@@ -12,7 +12,7 @@ void PirTest::test_decrypt_mod_q() {
   const uint64_t q = pir_params.get_rns_mods()[0];
   const uint64_t t = pir_params.get_plain_mod();
   const double sigma = pir_params.get_noise_std_dev();
-  std::mt19937_64 rng(std::random_device{}());
+  utils::SecureRng rng = utils::make_rng();
 
   std::vector<uint64_t> a(coeff_count, 0);
   a[0] = 1; a[1] = 2; a[2] = 4;

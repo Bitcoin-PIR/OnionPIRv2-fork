@@ -10,7 +10,7 @@
 
 
 // Build the K-limb sk lazily because its construction depends on PirParams.
-static RlweSk make_client_sk(const PirParams &pir_params, std::mt19937_64 &rng) {
+static RlweSk make_client_sk(const PirParams &pir_params, utils::SecureRng &rng) {
   const auto &qs_arr = pir_params.get_rns_mods();
   const std::vector<uint64_t> qs(qs_arr.begin(), qs_arr.end());
   return gen_secret_key_rns(DBConsts::PolyDegree, qs, rng);

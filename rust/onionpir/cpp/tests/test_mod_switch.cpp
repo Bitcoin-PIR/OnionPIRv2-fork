@@ -14,7 +14,7 @@ void PirTest::test_mod_switch() {
   const uint64_t small_q = pir_params.get_small_q();
   const uint64_t t = pir_params.get_plain_mod();
   const double sigma = pir_params.get_noise_std_dev();
-  std::mt19937_64 rng(std::random_device{}());
+  utils::SecureRng rng = utils::make_rng();
 
   std::vector<uint64_t> pt(coeff_count, 0);
   for (size_t i = 0; i < 10; ++i) { pt[i] = rand() % t; }

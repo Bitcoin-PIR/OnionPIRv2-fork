@@ -78,7 +78,7 @@ void PirTest::test_bv_keyswitch() {
 
   BENCH_PRINT("K=" << qs.size() << " N=" << N << " t=" << t);
 
-  std::mt19937_64 rng(std::random_device{}());
+  utils::SecureRng rng = utils::make_rng();
   RlweSk sk = gen_secret_key_rns(N, qs, rng);
 
   // Build a plaintext with a few distinctive coefficients.

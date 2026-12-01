@@ -6,7 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 
-RlweSk gen_secret_key(size_t N, uint64_t q, std::mt19937_64 &rng) {
+RlweSk gen_secret_key(size_t N, uint64_t q, utils::SecureRng &rng) {
   RlweSk sk;
   sk.data.resize(N);
   utils::sample_ternary(sk.data.data(), N, q, rng);
@@ -15,7 +15,7 @@ RlweSk gen_secret_key(size_t N, uint64_t q, std::mt19937_64 &rng) {
 }
 
 void encrypt_zero(const RlweSk &sk, size_t N, uint64_t q, double sigma,
-                  std::mt19937_64 &rng, RlweCt &ct, bool ntt_form) {
+                  utils::SecureRng &rng, RlweCt &ct, bool ntt_form) {
   ct.resize(N);
 
   // Sample a ← U([0, q)) and e ← Gaussian(0, sigma²), both in coefficient form.
@@ -106,7 +106,7 @@ int decrypt_and_budget(const RlweCt &ct, const RlweSk &sk, size_t N,
 
 void encrypt_bfv(const std::vector<uint64_t> &m, const RlweSk &sk,
                  size_t N, uint64_t q, uint64_t t, double sigma,
-                 std::mt19937_64 &rng, RlweCt &ct) {
+                 utils::SecureRng &rng, RlweCt &ct) {
   encrypt_zero(sk, N, q, sigma, rng, ct, /*ntt_form=*/false);
   const uint64_t delta = q / t;
   for (size_t i = 0; i < N && i < m.size(); i++) {
@@ -166,7 +166,7 @@ namespace {
 // Sample one shared ternary pattern; reduce per limb (-1 → q_k - 1).
 void sample_ternary_rns(uint64_t *out, size_t N,
                         const std::vector<uint64_t> &qs,
-                        std::mt19937_64 &rng) {
+                        utils::SecureRng &rng) {
   std::uniform_int_distribution<int> dist(0, 2);
   std::vector<int8_t> tern(N);
   for (size_t i = 0; i < N; i++) {
@@ -185,7 +185,7 @@ void sample_ternary_rns(uint64_t *out, size_t N,
 // Sample shared signed Gaussian e; reduce per limb into [0, q_k).
 void sample_gaussian_rns(uint64_t *out, size_t N,
                          const std::vector<uint64_t> &qs,
-                         double sigma, std::mt19937_64 &rng) {
+                         double sigma, utils::SecureRng &rng) {
   std::normal_distribution<double> dist(0.0, sigma);
   std::vector<int64_t> e(N);
   for (size_t i = 0; i < N; i++) e[i] = std::llround(dist(rng));
@@ -207,7 +207,7 @@ void sample_gaussian_rns(uint64_t *out, size_t N,
 }  // namespace
 
 RlweSk gen_secret_key_rns(size_t N, const std::vector<uint64_t> &qs,
-                          std::mt19937_64 &rng) {
+                          utils::SecureRng &rng) {
   RlweSk sk;
   sk.data.resize(N * qs.size());
   sample_ternary_rns(sk.data.data(), N, qs, rng);
@@ -219,7 +219,7 @@ RlweSk gen_secret_key_rns(size_t N, const std::vector<uint64_t> &qs,
 
 void encrypt_zero_rns(const RlweSk &sk, size_t N,
                       const std::vector<uint64_t> &qs,
-                      double sigma, std::mt19937_64 &rng,
+                      double sigma, utils::SecureRng &rng,
                       RlweCt &ct, bool ntt_form) {
   const size_t K = qs.size();
   ct.c0.assign(N * K, 0);
@@ -262,7 +262,7 @@ void encrypt_zero_rns(const RlweSk &sk, size_t N,
 
 void encrypt_bfv_rns(const std::vector<uint64_t> &m, const RlweSk &sk,
                      size_t N, const std::vector<uint64_t> &qs, uint64_t t,
-                     double sigma, std::mt19937_64 &rng, RlweCt &ct) {
+                     double sigma, utils::SecureRng &rng, RlweCt &ct) {
   encrypt_zero_rns(sk, N, qs, sigma, rng, ct, /*ntt_form=*/false);
 
   const size_t K = qs.size();

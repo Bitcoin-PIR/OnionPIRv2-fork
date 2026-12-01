@@ -62,7 +62,7 @@ public:
 private:
   const size_t client_id_;
   PirParams pir_params_;
-  std::mt19937_64 rng_;       // per-client PRNG for noise sampling
+  utils::SecureRng rng_;      // per-client CSPRNG for keys, masks and noise
   RlweSk rlwe_sk_;            // ternary sk, NTT form under q
 
   // Gets the query indices for a given plaintext

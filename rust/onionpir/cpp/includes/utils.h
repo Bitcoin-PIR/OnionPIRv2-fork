@@ -53,25 +53,6 @@ template <typename T> std::string to_string(T x) {
 
 namespace utils {
 
-// An mt19937_64 whose whole state is filled from the operating system's
-// entropy.
-//
-// A single-word seed, std::mt19937_64(std::random_device{}()), puts the
-// client's key and every mask within 2^32 guesses: the masks are sent to
-// the server in the clear, so replaying the generator for each candidate
-// seed recognises the right one (cpp/demo/seed_recovery_demo.cpp does
-// exactly that and recovers a key in minutes). Filling the state removes
-// that ceiling. The generator itself is still mt19937_64 — a linear
-// generator — so a transcript plus linear algebra remains a theoretical
-// path to the stream; a stream cipher in this seat is the eventual fix.
-inline std::mt19937_64 make_rng() {
-    std::random_device device;
-    std::array<uint32_t, 624> words;  // the whole 19968-bit state
-    for (auto &word : words) word = device();
-    std::seed_seq sequence(words.begin(), words.end());
-    return std::mt19937_64(sequence);
-}
-
 // Modular inverse using the extended Euclidean algorithm.
 // Returns true and sets result = value^{-1} mod modulus if gcd(value, modulus) == 1.
 // Returns false if value == 0 or gcd != 1 (not invertible).
@@ -259,14 +240,14 @@ size_t roundup_div(const size_t numerator, const size_t denominator);
 
 // Error polynomial: e[i] = round(N(0, sigma)) mod q.
 // Positive values stored as-is; negative values stored as q - |e| (two's complement mod q).
-void sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma, std::mt19937_64 &rng);
+void sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma, SecureRng &rng);
 
 // Uniform polynomial: a[i] uniformly in [0, q).
-void sample_uniform_poly(uint64_t *out, size_t N, uint64_t q, std::mt19937_64 &rng);
+void sample_uniform_poly(uint64_t *out, size_t N, uint64_t q, SecureRng &rng);
 
 // Ternary secret key: s[i] in {0, 1, q-1} with equal probability 1/3 each.
 // Stores 0 for 0, 1 for +1, q-1 for -1 (additive inverse).
-void sample_ternary(uint64_t *out, size_t N, uint64_t q, std::mt19937_64 &rng);
+void sample_ternary(uint64_t *out, size_t N, uint64_t q, SecureRng &rng);
 
 // Rescale a single coefficient from modulus inp_mod to out_mod using
 // centered (signed) round-to-nearest: lifts a into [-inp_mod/2, inp_mod/2),

@@ -262,7 +262,7 @@ BvGaloisKeys gen_bv_galois_keys(const PirParams &pir_params,
   const size_t expan_height = pir_params.get_expan_height();
   constexpr size_t N = DBConsts::PolyDegree;
 
-  std::mt19937_64 rng(std::random_device{}());
+  std::mt19937_64 rng = utils::make_rng();
 
   result.keys.reserve(expan_height);
   // creates 2049, 1025, 513, ... keys.

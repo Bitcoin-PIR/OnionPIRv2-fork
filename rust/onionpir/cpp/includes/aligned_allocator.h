@@ -5,16 +5,26 @@
 #include <new>
 #include <cstddef>
 #include <memory>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
-// A deleter that frees memory with std::free (for pointers allocated via aligned allocators)
+// The Windows C runtime has no aligned_alloc: its heap cannot free an aligned
+// block with free(). There the pair is _aligned_malloc / _aligned_free.
+
+// A deleter that frees memory from make_unique_aligned
 template <typename T>
 struct AlignedDeleter {
     void operator()(T* p) const noexcept {
+#ifdef _WIN32
+        _aligned_free(static_cast<void*>(p));
+#else
         std::free(static_cast<void*>(p));
+#endif
     }
 };
 
-// Factory: create a unique_ptr to an aligned array using std::aligned_alloc + std::free
+// Factory: create a unique_ptr to an aligned array (std::aligned_alloc + std::free off Windows)
 // Usage: auto ptr = make_unique_aligned<uint64_t, 64>(count);
 template <typename T, std::size_t Alignment>
 inline std::unique_ptr<T[], AlignedDeleter<T>> make_unique_aligned(std::size_t count) {
@@ -25,7 +35,11 @@ inline std::unique_ptr<T[], AlignedDeleter<T>> make_unique_aligned(std::size_t c
     if (total_size % Alignment != 0) {
         total_size = ((total_size / Alignment) + 1) * Alignment;
     }
+#ifdef _WIN32
+    void* raw = _aligned_malloc(total_size, Alignment);
+#else
     void* raw = std::aligned_alloc(Alignment, total_size);
+#endif
     if (!raw) {
         throw std::bad_alloc();
     }

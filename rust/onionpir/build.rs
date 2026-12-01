@@ -65,9 +65,18 @@ fn main() {
     // C++ runtime: libc++ on Apple (clang default), libstdc++ on Linux GCC.
     // MUST come last — both libonionpir.a and libhexl.a are C++ static
     // archives carrying unresolved std::/operator-new symbols.
+    //
+    // MinGW (`*-windows-gnu`) links libstdc++ statically: its DLL
+    // (`libstdc++-6.dll`, which pulls in `libgcc_s_seh-1.dll` and
+    // `libwinpthread-1.dll`) is part of the compiler, not of Windows, so a
+    // dynamic link would leave every consumer shipping three DLLs beside its
+    // executable. `-bundle` hands the archive to the final link instead of
+    // copying it into this crate's rlib.
     let target = env::var("TARGET").unwrap_or_default();
     if target.contains("apple") {
         println!("cargo:rustc-link-lib=dylib=c++");
+    } else if target.contains("windows-gnu") {
+        println!("cargo:rustc-link-lib=static:-bundle=stdc++");
     } else {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }

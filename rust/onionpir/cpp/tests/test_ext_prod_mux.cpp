@@ -12,7 +12,7 @@ void PirTest::test_ext_prod_mux() {
   const RnsTables &tables = pir_params.get_rns_tables();
   const uint64_t t = pir_params.get_plain_mod();
   const double sigma = pir_params.get_noise_std_dev();
-  std::mt19937_64 rng(0x1234ULL);
+  utils::SecureRng rng(utils::SecureRng::Key{});
 
   std::vector<uint64_t> a(coeff_count, 0), b(coeff_count, 0);
   a[0] = 5; a[1] = 7;

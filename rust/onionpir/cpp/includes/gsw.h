@@ -74,7 +74,7 @@ class GSWEval {
       @param rng       - randomness source for a, e.
     */
     GSWCt plain_to_gsw(std::vector<uint64_t> const &plaintext,
-                               const RlweSk &sk, std::mt19937_64 &rng);
+                               const RlweSk &sk, utils::SecureRng &rng);
 
     // Transform the given GSWCipher text from polynomial representation to NTT representation.
     void gsw_ntt_forward(GSWCt &gsw);

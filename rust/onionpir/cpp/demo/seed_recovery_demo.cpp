@@ -1,14 +1,14 @@
-// Recovers the 32-bit seed of the engine's client RNG by brute force.
+// Recovers the 32-bit seed of the pre-ChaCha20 client RNG by brute force.
 //
-// PirClient seeds one std::mt19937_64 from a single std::random_device{}()
-// draw — 32 bits — and draws both the secret key (gen_secret_key_rns, via
-// utils::sample_ternary) and every encryption mask (utils::sample_uniform_poly)
-// from it. The masks go to the server in the clear (c1 of each ciphertext),
-// so a server that records one mask can replay the generator for every
-// possible seed, recognise the right one, and read off the key.
+// The affected PirClient seeded one std::mt19937_64 from a single
+// std::random_device{}() draw and used it for both the secret key and every
+// encryption mask. The masks go to the server in the clear (c1 of each
+// ciphertext), so a server could replay each candidate seed, recognise the
+// right one from a mask, and recover the key.
 //
-// This program demonstrates that with the engine's own samplers, so the
-// draw sequence cannot drift from the real client's.
+// Current clients use an OS-seeded ChaCha20 SecureRng instead. To keep this
+// historical attack reproducible without reintroducing a weak production RNG,
+// the legacy samplers are copied into this demo.
 //
 // Build (from the repository root; HEXL is not needed, the shim is fine.
 // Benchmark, not Release: the debug-print macros are undefined otherwise):
@@ -40,6 +40,45 @@
 
 namespace {
 
+void legacy_sample_ternary(uint64_t *out, size_t N, uint64_t q,
+                           std::mt19937_64 &rng) {
+    std::uniform_int_distribution<int> dist(0, 2);
+    for (size_t i = 0; i < N; i++) {
+        const int v = dist(rng);
+        out[i] = v == 0 ? 0 : (v == 1 ? 1 : q - 1);
+    }
+}
+
+RlweSk legacy_gen_secret_key_rns(size_t N, const std::vector<uint64_t> &qs,
+                                 std::mt19937_64 &rng) {
+    RlweSk sk;
+    sk.data.resize(N * qs.size());
+    std::uniform_int_distribution<int> dist(0, 2);
+    std::vector<int8_t> tern(N);
+    for (size_t i = 0; i < N; i++) {
+        const int v = dist(rng);
+        tern[i] = static_cast<int8_t>(v == 2 ? -1 : v);
+    }
+    for (size_t k = 0; k < qs.size(); k++) {
+        uint64_t *out = sk.data.data() + k * N;
+        for (size_t i = 0; i < N; i++) {
+            out[i] = tern[i] == 0 ? 0 : (tern[i] > 0 ? 1 : qs[k] - 1);
+        }
+        utils::ntt_fwd(out, N, qs[k]);
+    }
+    return sk;
+}
+
+void legacy_sample_uniform_poly(uint64_t *out, size_t N, uint64_t q,
+                                std::mt19937_64 &rng) {
+    const uint64_t limit = ~uint64_t{0} - ((~uint64_t{0}) % q);
+    for (size_t i = 0; i < N; i++) {
+        uint64_t r;
+        do { r = rng(); } while (r >= limit);
+        out[i] = r % q;
+    }
+}
+
 struct Victim {
     uint32_t seed;
     RlweSk sk;                // the secret key, as the client holds it
@@ -53,9 +92,9 @@ Victim make_victim(uint32_t seed, const PirParams &params) {
     const std::vector<uint64_t> qs = params.get_rns_mods();
     std::mt19937_64 rng(seed);
     Victim victim{seed, {}, {}};
-    victim.sk = gen_secret_key_rns(N, qs, rng);
+    victim.sk = legacy_gen_secret_key_rns(N, qs, rng);
     victim.a.resize(N);
-    utils::sample_uniform_poly(victim.a.data(), N, qs[0], rng);
+    legacy_sample_uniform_poly(victim.a.data(), N, qs[0], rng);
     return victim;
 }
 
@@ -63,13 +102,12 @@ Victim make_victim(uint32_t seed, const PirParams &params) {
 // generator is consumed exactly as the client did: the key's ternary
 // draws first, then the mask's rejection sampling.
 bool first_mask_matches(uint32_t seed, const Victim &victim, size_t N,
-                         uint64_t q, uint64_t limit,
-                         std::vector<uint64_t> &ternary) {
+                         uint64_t q, std::vector<uint64_t> &ternary) {
     std::mt19937_64 rng(seed);
-    utils::sample_ternary(ternary.data(), N, q, rng);
+    legacy_sample_ternary(ternary.data(), N, q, rng);
     uint64_t r;
-    do { r = rng(); } while (r >= limit);
-    return r % q == victim.a[0];
+    legacy_sample_uniform_poly(&r, 1, q, rng);
+    return r == victim.a[0];
 }
 
 }  // namespace
@@ -84,7 +122,6 @@ int main(int argc, char **argv) {
     const PirParams params(1024);
     const size_t N = DBConsts::PolyDegree;
     const uint64_t q = params.get_rns_mods()[0];
-    const uint64_t limit = ~uint64_t{0} - ((~uint64_t{0}) % q);
 
     const Victim victim = make_victim(seed, params);
     printf("victim seed      0x%x (%u)\n", seed, seed);
@@ -123,7 +160,7 @@ int main(int argc, char **argv) {
                 if (task >= (1ull << 32)) break;
                 const uint64_t end = std::min(task + chunk, 1ull << 32);
                 for (uint64_t s = task; s < end; s++) {
-                    if (first_mask_matches((uint32_t)s, victim, N, q, limit, ternary)) {
+                    if (first_mask_matches((uint32_t)s, victim, N, q, ternary)) {
                         // Full check: replay the seed and compare key and mask.
                         const Victim replay = make_victim((uint32_t)s, params);
                         if (replay.a == victim.a &&

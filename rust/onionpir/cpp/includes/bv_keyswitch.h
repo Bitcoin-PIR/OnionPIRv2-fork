@@ -63,7 +63,7 @@ public:
 // Error σ is read from pir_params.get_noise_std_dev().
 BvKeySwitchKey gen_bv_ks_key(const PirParams &pir_params,
                              const RlweSk &sk, uint32_t galois_k,
-                             std::mt19937_64 &rng);
+                             utils::SecureRng &rng);
 
 // Generate a full set of BV key-switching keys for all expansion-level
 // automorphisms. Error σ is read from pir_params.get_noise_std_dev().

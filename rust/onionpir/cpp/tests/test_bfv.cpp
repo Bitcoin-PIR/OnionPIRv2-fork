@@ -16,7 +16,7 @@ void PirTest::bfv_example() {
   const double sigma = pir_params.get_noise_std_dev();
   BENCH_PRINT("N=" << N << "  q=" << q << "  t=" << t);
 
-  std::mt19937_64 rng(std::random_device{}());
+  utils::SecureRng rng = utils::make_rng();
   RlweSk sk = gen_secret_key(N, q, rng);
 
   // ============== BFV + BFV addition (coefficient form) ==============

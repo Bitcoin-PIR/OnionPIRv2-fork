@@ -2,6 +2,7 @@
 #include "pir.h"
 #include "rlwe.h"
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -51,6 +52,25 @@ template <typename T> std::string to_string(T x) {
 }
 
 namespace utils {
+
+// An mt19937_64 whose whole state is filled from the operating system's
+// entropy.
+//
+// A single-word seed, std::mt19937_64(std::random_device{}()), puts the
+// client's key and every mask within 2^32 guesses: the masks are sent to
+// the server in the clear, so replaying the generator for each candidate
+// seed recognises the right one (cpp/demo/seed_recovery_demo.cpp does
+// exactly that and recovers a key in minutes). Filling the state removes
+// that ceiling. The generator itself is still mt19937_64 — a linear
+// generator — so a transcript plus linear algebra remains a theoretical
+// path to the stream; a stream cipher in this seat is the eventual fix.
+inline std::mt19937_64 make_rng() {
+    std::random_device device;
+    std::array<uint32_t, 624> words;  // the whole 19968-bit state
+    for (auto &word : words) word = device();
+    std::seed_seq sequence(words.begin(), words.end());
+    return std::mt19937_64(sequence);
+}
 
 // Modular inverse using the extended Euclidean algorithm.
 // Returns true and sets result = value^{-1} mod modulus if gcd(value, modulus) == 1.

@@ -18,12 +18,12 @@ static RlweSk make_client_sk(const PirParams &pir_params, std::mt19937_64 &rng) 
 
 PirClient::PirClient(const PirParams &pir_params)
     : client_id_(rand()), pir_params_(pir_params),
-      rng_(std::random_device{}()),
+      rng_(utils::make_rng()),
       rlwe_sk_(make_client_sk(pir_params, rng_)) {}
 
 PirClient::PirClient(const PirParams &pir_params, size_t client_id, RlweSk sk)
     : client_id_(client_id), pir_params_(pir_params),
-      rng_(std::random_device{}()),
+      rng_(utils::make_rng()),
       rlwe_sk_(std::move(sk)) {}
 
 GSWCt PirClient::generate_gsw_from_key() {

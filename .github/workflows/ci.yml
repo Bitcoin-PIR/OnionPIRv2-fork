@@ -90,7 +90,9 @@ jobs:
 
       - name: Check that the Rust build uses what this job is for
         run: |
-          cache=$(ls target/release/build/onionpir-*/out/build/CMakeCache.txt | head -n 1)
+          # cargo has laid build directories out in more than one way.
+          cache=$(find target/release/build -path '*onionpir*' -name CMakeCache.txt | head -n 1)
+          test -n "$cache"
           grep '^HEXL_DIR' "$cache" || true
           if [ "${{ matrix.hexl }}" = ON ]; then
             grep -q '^HEXL_DIR:PATH=.*hexl-prefix' "$cache"

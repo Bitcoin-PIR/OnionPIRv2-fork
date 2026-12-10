@@ -3,6 +3,7 @@
 #include "logging.h"
 #include "database_constants.h"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Precomputed constants used by the K=2 CRT compose/decompose helpers.
@@ -106,6 +107,15 @@ public:
       ? num_keys * rows_per_key * (per_poly_bytes + 32)
       : num_keys * rows_per_key * 2 * per_poly_bytes;
   }
+
+  // Bytes of one response: two polynomials of N coefficients under small_q,
+  // bit-packed (PirServer::save_resp_to_stream).
+  size_t get_response_bytes() const;
+
+  // Every parameter that a wire blob or a preprocessed table depends on, as
+  // one ASCII line. Two builds interoperate, and can share tables, exactly
+  // when their strings are equal. The database shape is not part of it.
+  std::string id_string() const;
 
   void print_params() const;
 

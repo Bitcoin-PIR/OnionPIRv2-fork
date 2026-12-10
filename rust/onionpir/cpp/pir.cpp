@@ -3,9 +3,11 @@
 #include "utils.h"
 #include "hexl/hexl.hpp"
 
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 void PirParams::init_composite_rns() {
@@ -101,6 +103,30 @@ const size_t PirParams::get_ct_mod_width() const {
     ct_mod_width += rns_mod_bits_[i];
   }
   return ct_mod_width;
+}
+
+size_t PirParams::get_response_bytes() const {
+  const size_t width = static_cast<size_t>(std::bit_width(small_q_ - 1));
+  return (2 * DBConsts::PolyDegree * width + 7) / 8;
+}
+
+std::string PirParams::id_string() const {
+  std::ostringstream s;
+  s << "onionpir;wire=2;N=" << DBConsts::PolyDegree << ";q=";
+  for (size_t i = 0; i < rns_mods_.size(); ++i) {
+    s << (i ? "*" : "") << rns_mods_[i];
+  }
+  if (composite_rns_.enabled) {
+    s << ";first_dim=" << composite_rns_.q1 << "*" << composite_rns_.q2;
+  }
+  s << ";t=" << plain_mod_ << ";small_q=" << small_q_
+    << ";sigma_x100=" << std::llround(DBConsts::NoiseStdDev * 100)
+    << ";tree_height=" << DBConsts::TREE_HEIGHT
+    << ";fst_dim_pow2=" << (DBConsts::FST_DIM_POW2 ? 1 : 0)
+    << ";l_ep=" << DBConsts::L_EP << ";l_key=" << DBConsts::L_KEY
+    << ";l_ks=" << DBConsts::L_KS
+    << ";center=" << (DBConsts::CenterPlaintext ? 1 : 0);
+  return s.str();
 }
 
 void PirParams::print_params() const {

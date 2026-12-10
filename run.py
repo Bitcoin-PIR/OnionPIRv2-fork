@@ -24,6 +24,8 @@ CONFIG_ALIASES = {
 
     "n4096_k2":      "CONFIG_N4096_K2_MP",
     "n4096_k2_mp":   "CONFIG_N4096_K2_MP",
+
+    "n4096_k1_comp": "CONFIG_N4096_K1_COMP",
 }
 
 

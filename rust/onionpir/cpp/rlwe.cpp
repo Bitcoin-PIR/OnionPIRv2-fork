@@ -182,28 +182,6 @@ void sample_ternary_rns(uint64_t *out, size_t N,
   }
 }
 
-// Sample shared signed Gaussian e; reduce per limb into [0, q_k).
-void sample_gaussian_rns(uint64_t *out, size_t N,
-                         const std::vector<uint64_t> &qs,
-                         double sigma, utils::SecureRng &rng) {
-  std::normal_distribution<double> dist(0.0, sigma);
-  std::vector<int64_t> e(N);
-  for (size_t i = 0; i < N; i++) e[i] = std::llround(dist(rng));
-  for (size_t k = 0; k < qs.size(); k++) {
-    const uint64_t qk = qs[k];
-    uint64_t *out_k = out + k * N;
-    for (size_t i = 0; i < N; i++) {
-      const int64_t v = e[i];
-      if (v >= 0) {
-        out_k[i] = static_cast<uint64_t>(v) % qk;
-      } else {
-        const uint64_t abs_v = static_cast<uint64_t>(-v) % qk;
-        out_k[i] = (abs_v == 0) ? 0 : qk - abs_v;
-      }
-    }
-  }
-}
-
 }  // namespace
 
 RlweSk gen_secret_key_rns(size_t N, const std::vector<uint64_t> &qs,
@@ -222,17 +200,27 @@ void encrypt_zero_rns(const RlweSk &sk, size_t N,
                       double sigma, utils::SecureRng &rng,
                       RlweCt &ct, bool ntt_form) {
   const size_t K = qs.size();
-  ct.c0.assign(N * K, 0);
   ct.c1.assign(N * K, 0);
 
   // Per-limb uniform a.
   for (size_t k = 0; k < K; k++) {
     utils::sample_uniform_poly(ct.c1.data() + k * N, N, qs[k], rng);
   }
+  encrypt_zero_rns_with_mask(sk, N, qs, sigma, rng, ct, ntt_form);
+}
+
+void encrypt_zero_rns_with_mask(const RlweSk &sk, size_t N,
+                                const std::vector<uint64_t> &qs,
+                                double sigma, utils::SecureRng &rng,
+                                RlweCt &ct, bool ntt_form) {
+  const size_t K = qs.size();
+  if (ct.c1.size() != N * K)
+    throw std::invalid_argument("encrypt_zero_rns_with_mask: mask is not N * K values");
+  ct.c0.assign(N * K, 0);
 
   // Shared signed e, reduced per limb.
   std::vector<uint64_t> e(N * K);
-  sample_gaussian_rns(e.data(), N, qs, sigma, rng);
+  utils::sample_gaussian_rns(e.data(), N, qs, sigma, rng);
 
   // c0_k = -(a_k * sk_k + e_k) mod q_k.
   std::vector<uint64_t> a_ntt(N);

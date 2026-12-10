@@ -30,12 +30,14 @@ public final class OnionKeyStore implements AutoCloseable {
     /** Package-private — used by {@link OnionPirServer#setKeyStore}. */
     Pointer raw() { return handle; }
 
-    public void setGaloisKeys(long clientId, byte[] data) {
-        LIB.onion_key_store_set_galois_keys(handle, clientId, data, data.length);
+    /** @return {@code false}, storing nothing, if the blob is malformed. */
+    public boolean setGaloisKeys(long clientId, byte[] data) {
+        return LIB.onion_key_store_set_galois_keys(handle, clientId, data, data.length) != 0;
     }
 
-    public void setGswKey(long clientId, byte[] data) {
-        LIB.onion_key_store_set_gsw_key(handle, clientId, data, data.length);
+    /** @return {@code false}, storing nothing, if the blob is malformed. */
+    public boolean setGswKey(long clientId, byte[] data) {
+        return LIB.onion_key_store_set_gsw_key(handle, clientId, data, data.length) != 0;
     }
 
     public boolean hasClient(long clientId) {

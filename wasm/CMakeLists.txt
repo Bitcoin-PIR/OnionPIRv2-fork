@@ -53,6 +53,7 @@ set(ONIONPIR_CLIENT_SRC
     "${CPP_ROOT}/pir.cpp"
     "${CPP_ROOT}/rlwe.cpp"
     "${CPP_ROOT}/utils.cpp"
+    "${CPP_ROOT}/wire.cpp"
     "${CPP_ROOT}/hexl_shim.cpp"      # scalar fallback (HEXL is x86-only)
     "${CPP_ROOT}/shared_key_store.cpp"  # pulled in by server.h transitively
     "${CPP_ROOT}/onion_ffi.cpp"      # C ABI — bindings.cpp calls into it

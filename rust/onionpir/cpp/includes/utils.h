@@ -102,8 +102,8 @@ void ntt_inv(uint64_t *data, size_t N, uint64_t q);
 // Register a custom 2N-th root of unity for a single (N, q). HEXL's default
 // NTT ctor searches for a primitive root, but only works when q is prime.
 // Composite-mod first-dim (q = q1 * q2) needs a CRT-combined root supplied
-// externally. Call once during PirParams construction; thread-safe to read
-// thereafter.
+// externally. Called by every PirParams construction; safe from several
+// threads, and registering the same (N, q, root) again is a no-op.
 void register_ntt_root(size_t N, uint64_t q, uint64_t root);
 
 // Garner's CRT combine: given w1 ≡ w (mod q1), w2 ≡ w (mod q2) with
@@ -241,6 +241,11 @@ size_t roundup_div(const size_t numerator, const size_t denominator);
 // Error polynomial: e[i] = round(N(0, sigma)) mod q.
 // Positive values stored as-is; negative values stored as q - |e| (two's complement mod q).
 void sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma, SecureRng &rng);
+
+// One error polynomial for K limbs: e[i] = round(N(0, sigma)) sampled once,
+// then reduced into [0, q_k) for every limb k. out has N * K values.
+void sample_gaussian_rns(uint64_t *out, size_t N, const std::vector<uint64_t> &qs,
+                         double sigma, SecureRng &rng);
 
 // Uniform polynomial: a[i] uniformly in [0, q).
 void sample_uniform_poly(uint64_t *out, size_t N, uint64_t q, SecureRng &rng);

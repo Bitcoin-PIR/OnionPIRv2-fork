@@ -87,6 +87,12 @@ void level_mat_mat_32(const uint32_t *A_data, const uint32_t *B_data,
                       uint64_t *out_data, size_t m, size_t n, size_t levels,
                       uint64_t q);
 
+// One level of level_mat_mat_32: A is m x n, B is n x 2 (interleaved), out is
+// m x 2 (interleaved), every output reduced mod q. Exact for any n < 2^32 and
+// q < 2^32.
+void mat_mat_32(const uint32_t *A, const uint32_t *B, uint64_t *out, size_t m,
+                size_t n, uint64_t q);
+
 // ======================== COMPONENT WISE MULTIPLICATION ========================
 
 // These are examples of component wise multiplication. This demonstrates the

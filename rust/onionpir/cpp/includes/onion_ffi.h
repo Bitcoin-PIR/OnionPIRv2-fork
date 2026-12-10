@@ -53,6 +53,24 @@ typedef struct {
 // num_entries=0 → use the compiled-in default from DBConsts.
 OnionPirParamsInfo onion_params_info(uint64_t num_entries);
 
+// Every parameter a wire blob or a preprocessed table depends on, as one
+// ASCII line (not NUL-terminated). Two builds interoperate, and can share
+// tables, exactly when their strings are equal. Caller frees.
+OnionBuf onion_params_id(void);
+
+// Exact sizes of the wire blobs; all four are fixed by the parameter set.
+// Queries and keys are seeded and bit-packed (cpp/includes/wire.h): the
+// second polynomial of every ciphertext is expanded from a public 32-byte
+// seed, and each coefficient takes the bit length of its modulus.
+typedef struct {
+    uint64_t query_bytes;
+    uint64_t galois_keys_bytes;
+    uint64_t gsw_key_bytes;
+    uint64_t response_bytes;
+} OnionWireSizes;
+
+OnionWireSizes onion_wire_sizes(void);
+
 // ============================================================================
 //   Opaque handles
 // ============================================================================
@@ -142,11 +160,12 @@ OnionBuf onion_server_get_original_plaintext(OnionServerHandle h,
                                              uint64_t pt_idx);
 
 // Register a client's keys. The keys are deserialized once and held until the
-// client is removed.
-void onion_server_set_galois_keys(OnionServerHandle h, uint64_t client_id,
-                                  const uint8_t *data, size_t len);
-void onion_server_set_gsw_key(OnionServerHandle h, uint64_t client_id,
-                              const uint8_t *data, size_t len);
+// client is removed. Returns 1 on success, 0 if the blob is malformed (wrong
+// length, a coefficient not below its modulus); nothing is stored then.
+int onion_server_set_galois_keys(OnionServerHandle h, uint64_t client_id,
+                                 const uint8_t *data, size_t len);
+int onion_server_set_gsw_key(OnionServerHandle h, uint64_t client_id,
+                             const uint8_t *data, size_t len);
 
 // Run the full PIR query and return the bit-packed response. Caller frees.
 OnionBuf onion_server_answer_query(OnionServerHandle h, uint64_t client_id,
@@ -186,6 +205,12 @@ int onion_server_load_db(OnionServerHandle h, const char *path);
 int onion_server_load_db_from_borrowed(OnionServerHandle h,
                                        const uint8_t *data, size_t len);
 
+// The bytes onion_server_save_db writes, into a caller-owned buffer of exactly
+// onion_server_db_blob_len(h) bytes (for example a slice of a memory-mapped
+// output file). Returns 1 on success, 0 on a wrong length or an empty DB.
+uint64_t onion_server_db_blob_len(OnionServerHandle h);
+int onion_server_save_db_to_buffer(OnionServerHandle h, uint8_t *dst, size_t len);
+
 // ─── SharedKeyStore ────────────────────────────────────────────────────────
 // A single store of (deserialized) client galois + GSW keys, shared across
 // many servers. Bounded LRU (max 100 clients today). Attach with
@@ -196,13 +221,13 @@ typedef void *OnionKeyStoreHandle;
 OnionKeyStoreHandle onion_key_store_new(void);
 void                onion_key_store_free(OnionKeyStoreHandle h);
 
-// Register a client's serialized key blob (same wire format as
-// onion_server_set_galois_keys / onion_server_set_gsw_key).
+// Register a client's serialized key blob (same wire format and return value
+// as onion_server_set_galois_keys / onion_server_set_gsw_key).
 // May silently drop the LRU client to fit MAX_CLIENTS.
-void onion_key_store_set_galois_keys(OnionKeyStoreHandle h, uint64_t client_id,
-                                     const uint8_t *data, size_t len);
-void onion_key_store_set_gsw_key(OnionKeyStoreHandle h, uint64_t client_id,
-                                 const uint8_t *data, size_t len);
+int onion_key_store_set_galois_keys(OnionKeyStoreHandle h, uint64_t client_id,
+                                    const uint8_t *data, size_t len);
+int onion_key_store_set_gsw_key(OnionKeyStoreHandle h, uint64_t client_id,
+                                const uint8_t *data, size_t len);
 
 // 1 if both key types are loaded for client_id, else 0.
 int  onion_key_store_has_client(OnionKeyStoreHandle h, uint64_t client_id);
@@ -223,19 +248,33 @@ void onion_server_set_key_store(OnionServerHandle server,
 // Attach a shared NTT-expanded backing store; each call's `index_table` maps
 // this server's logical plaintext ids → physical entry ids in `store`. The
 // store must outlive the server. Layout: store[level * shared_num_entries +
-// entry_id], same layout the matmul reads internally. db_coeff_t is uint64
-// in the default config (n=2048, K=1).
+// entry_id], level in [0, coeff_val_cnt), one uint64 per element. With a
+// composite first dimension (the *_COMP configurations) the uint64 holds both
+// limbs of the coefficient: c mod q1 in the low 32 bits, c mod q2 in the high
+// 32 bits. onion_ntt_into_shared_store writes this layout.
 //
 // Pass store=NULL to detach (after which the server has no DB until a fresh
 // gen_data / push_plaintexts / load_db).
 //
-// Returns 1 on success, 0 on validation failure (composite-first-dim
-// config, mismatched index_table_len, etc).
+// Returns 1 on success, 0 on validation failure (mismatched index_table_len,
+// an index_table entry >= shared_num_entries).
 int onion_server_set_shared_database(OnionServerHandle h,
                                      const uint64_t *store,
                                      uint64_t shared_num_entries,
                                      const uint32_t *index_table,
                                      uint64_t index_table_len);
+
+// Transform `count` plaintexts (count * N coefficients in [0, t), plaintext p
+// at p * N) to NTT form and write them as entries [offset, offset + count) of
+// a shared store of `shared_num_entries` entries. Needs no handle: the result
+// depends only on the compiled-in parameters. `store` holds coeff_val_cnt *
+// shared_num_entries uint64 and may be a memory-mapped file; calls on
+// disjoint entry ranges may run concurrently. Returns 1 on success, 0 if the
+// range does not fit. Only for configurations whose stored coefficient is a
+// uint64 (every K = 1 configuration).
+int onion_ntt_into_shared_store(uint64_t *store, uint64_t shared_num_entries,
+                                const uint64_t *plaintexts, uint64_t count,
+                                uint64_t offset);
 
 // ─── Async QueryQueue ──────────────────────────────────────────────────────
 //

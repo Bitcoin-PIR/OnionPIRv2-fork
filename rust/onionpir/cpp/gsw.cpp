@@ -3,6 +3,7 @@
 #include "logging.h"
 #include "bv_keyswitch.h"
 #include "database_constants.h"
+#include "hexl/hexl.hpp"
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
@@ -128,6 +129,14 @@ void GSWEval::external_product(GSWCt const &gsw_enc, RlweCt const &bfv,
   }
   TIME_END(log_keys.decomp);
   const size_t gsw_rows = decomposed_bfv.size();  // 2 * l_
+  if (gsw_enc.size() < gsw_rows) {
+    throw std::invalid_argument("GSWEval::external_product: GSW key row count mismatch");
+  }
+  for (size_t j = 0; j < gsw_rows; ++j) {
+    if (gsw_enc[j].size() < 2 * coeff_val_cnt) {
+      throw std::invalid_argument("GSWEval::external_product: GSW key row width mismatch");
+    }
+  }
 
   // Transform decomposed coefficients to NTT form
   decomp_to_ntt(decomposed_bfv, context);
@@ -256,8 +265,8 @@ void GSWEval::decomp_rlwe_single_mod(RlweCt const &ct, std::vector<std::vector<u
 
     // signed gadget decomposition
     for (size_t k = 0; k < coeff_count; k++) {
-      // Use a stack buffer; l_ is small (≤12).
-      uint64_t digit_vals[16];  // ! for now we assume l_ <= 16. Reasonable for practical params.
+      // Stack buffer: l_ <= MaxGadgetLen (static_assert in database_constants.h).
+      uint64_t digit_vals[DBConsts::MaxGadgetLen];
       bvks::signed_gadget_decompose(poly_ptr[k], base_log2_, q, digit_vals, l_);
       for (size_t p = 0; p < l_; p++) {
         digit_matrix[p][k] = digit_vals[p];
@@ -291,7 +300,7 @@ void GSWEval::decomp_to_ntt(std::vector<std::vector<uint64_t>> &decomp_coeffs,
   TIME_END(log_keys.ntt);
 }
 
-void GSWEval::query_to_gsw(std::vector<RlweCt> query, GSWCt gsw_key,
+void GSWEval::query_to_gsw(std::vector<RlweCt> query, const GSWCt &gsw_key,
                            GSWCt &output) {
   const size_t curr_l = query.size();
   output.resize(curr_l);
@@ -326,7 +335,8 @@ void GSWEval::query_to_gsw(std::vector<RlweCt> query, GSWCt gsw_key,
 }
 
 GSWCt GSWEval::plain_to_gsw(std::vector<uint64_t> const &plaintext,
-                                    const RlweSk &sk, utils::SecureRng &rng) {
+                                    const RlweSk &sk, utils::SecureRng &rng,
+                                    const wire::Seed *seed) {
   constexpr size_t N = DBConsts::PolyDegree;
   const size_t K = pir_params_.K();
   const auto &rns_mods_arr = pir_params_.get_rns_mods();
@@ -355,35 +365,49 @@ GSWCt GSWEval::plain_to_gsw(std::vector<uint64_t> const &plaintext,
     return (abs_v >= qk) ? (qk - (abs_v % qk)) % qk : (qk - abs_v);
   };
 
-  RlweCt ct;
+  // msg[0] = m and msg[1] = m * s, per limb, NTT form.
+  std::vector<uint64_t> msg[2] = {std::vector<uint64_t>(K * N),
+                                  std::vector<uint64_t>(K * N)};
+  for (size_t k = 0; k < K; ++k) {
+    uint64_t *m_k = msg[0].data() + k * N;
+    for (size_t coef = 0; coef < N; ++coef) m_k[coef] = canon_mj(coef, qs[k]);
+    utils::ntt_fwd(m_k, N, qs[k]);
+    intel::hexl::EltwiseMultMod(msg[1].data() + k * N, m_k,
+                                sk.data.data() + k * N, N, qs[k], 1);
+  }
+
+  std::vector<uint64_t> e(K * N), tmp(N);
   for (size_t half = 0; half < 2; ++half) {
     for (size_t r = 0; r < rows_per_half; ++r) {
-      // Fresh K-limb Enc_sk(0) in coefficient form.
-      encrypt_zero_rns(sk, N, qs, sigma, rng, ct, /*ntt_form=*/false);
+      const size_t row = half * rows_per_half + r;
+      uint64_t *c0 = output[row].data();
+      uint64_t *c1 = output[row].data() + K * N;
 
-      // Add gadget * plaintext under every limb.
-      for (size_t k = 0; k < K; ++k) {
-        const uint64_t qk = qs[k];
-        const uint64_t g  = gadget_table[k][r];
-        uint64_t *target = ct.data(half) + k * N;
-        for (size_t coef = 0; coef < N; ++coef) {
-          const uint64_t mj = canon_mj(coef, qk);
-          const uint64_t val =
-              static_cast<uint64_t>(static_cast<inter_coeff_t>(mj) * g % qk);
-          target[coef] = (target[coef] + val) % qk;
+      // Mask a, uniform in NTT form.
+      if (seed != nullptr) {
+        wire::expand_mask(*seed, wire::Stream::GswKey,
+                          static_cast<uint32_t>(row), qs, N, c1);
+      } else {
+        for (size_t k = 0; k < K; ++k) {
+          utils::sample_uniform_poly(c1 + k * N, N, qs[k], rng);
         }
       }
 
-      // NTT each limb in place, then concatenate into the row.
+      // One signed Gaussian e, reduced per limb.
+      utils::sample_gaussian_rns(e.data(), N, qs, sigma, rng);
+
+      // c0 = g * msg[half] - a * s + e under every limb.
       for (size_t k = 0; k < K; ++k) {
-        utils::ntt_fwd(ct.c0.data() + k * N, N, qs[k]);
-        utils::ntt_fwd(ct.c1.data() + k * N, N, qs[k]);
+        const uint64_t qk = qs[k];
+        uint64_t *c0_k = c0 + k * N;
+        uint64_t *e_k = e.data() + k * N;
+        utils::ntt_fwd(e_k, N, qk);
+        intel::hexl::EltwiseFMAMod(c0_k, msg[half].data() + k * N,
+                                   gadget_table[k][r], e_k, N, qk, 1);
+        intel::hexl::EltwiseMultMod(tmp.data(), c1 + k * N,
+                                    sk.data.data() + k * N, N, qk, 1);
+        intel::hexl::EltwiseSubMod(c0_k, c0_k, tmp.data(), N, qk);
       }
-      const size_t row = half * rows_per_half + r;
-      std::memcpy(output[row].data(),           ct.c0.data(),
-                  K * N * sizeof(uint64_t));
-      std::memcpy(output[row].data() + K * N,   ct.c1.data(),
-                  K * N * sizeof(uint64_t));
     }
   }
 

@@ -221,11 +221,13 @@ void level_mat_mat_nochunk_u64(const uint32_t *A_data, const uint32_t *B_data,
 // for q < 2³⁰). Final 16-lane horizontal sum widens to uint128 + Barrett for
 // one mod-q per output element. Callers check the bound: see level_mat_mat
 // and level_mat_mat_32.
-static inline uint64_t hsum_to_u128_mod(__m512i v, const utils::BarrettU128 &b) {
-  alignas(64) uint64_t buf[8];
-  _mm512_store_si512((__m512i*)buf, v);
+static inline uint64_t hsum_pair_to_u128_mod(__m512i ve, __m512i vo,
+                                             const utils::BarrettU128 &b) {
+  alignas(64) uint64_t bufe[8], bufo[8];
+  _mm512_store_si512((__m512i*)bufe, ve);
+  _mm512_store_si512((__m512i*)bufo, vo);
   uint128_t s = 0;
-  for (int i = 0; i < 8; ++i) s += buf[i];
+  for (int i = 0; i < 8; ++i) s += static_cast<uint128_t>(bufe[i]) + bufo[i];
   return utils::barrett_reduce_u128(s, b);
 }
 
@@ -254,8 +256,10 @@ static inline void mat_mat_avx512_safe(const uint32_t *__restrict A,
       acc1_e = _mm512_add_epi64(acc1_e, _mm512_mul_epu32(a, b1));
       acc1_o = _mm512_add_epi64(acc1_o, _mm512_mul_epu32(a_hi, b1_hi));
     }
-    uint64_t t0 = hsum_to_u128_mod(_mm512_add_epi64(acc0_e, acc0_o), b128);
-    uint64_t t1 = hsum_to_u128_mod(_mm512_add_epi64(acc1_e, acc1_o), b128);
+    // Widen even and odd 64-bit lane sums to uint128 before adding them, so
+    // each 64-bit lane holds floor(n/16) products rather than 2*floor(n/16).
+    uint64_t t0 = hsum_pair_to_u128_mod(acc0_e, acc0_o, b128);
+    uint64_t t1 = hsum_pair_to_u128_mod(acc1_e, acc1_o, b128);
     for (size_t k = simd_end; k < cols; ++k) {
       const uint128_t a = Ar[k];
       t0 = utils::barrett_reduce_u128(t0 + a * B0[k], b128);
@@ -303,44 +307,71 @@ uint32_t level_mat_mat_stream_only(const uint32_t *A_data, size_t m,
   return sink;
 }
 
-// Portable 32x32 -> 64 mat-mat for one modulus q < 2^32, any n < 2^32.
+// Portable 32x32 -> 64 mat-mat for one modulus q < 2^32, any n < 2^32. B0 and
+// B1 are the two columns of B.
 //
 // A sum of n products of two values below q does not fit 64 bits once
-// n * q^2 >= 2^64 (n = 512 with a 29-bit q is already 2^67). The low and the
-// high 32 bits of every product are therefore summed separately: each sum
-// grows by less than 2^32 per term, so neither can overflow, and the two are
-// combined into one 128-bit value for a single reduction per output.
-static void level_mat_mat_32_portable(const uint32_t *A_data,
-                                      const uint32_t *B_data,
-                                      uint64_t *out_data, size_t m, size_t n,
-                                      size_t levels, uint64_t q) {
-  for (size_t level = 0; level < levels; ++level) {
-    const uint32_t *A_ptr = A_data + level * (m * n);
-    const uint32_t *B_ptr = B_data + level * (n * 2);
-    uint64_t       *C_ptr = out_data + level * (m * 2);
-    for (size_t i = 0; i < m; ++i) {
-      const uint32_t *Ar = A_ptr + i * n;
-      uint64_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+// n * q^2 >= 2^64 (n = 512 with a 29-bit q is already 2^67). Products are
+// therefore summed in blocks that do fit, floor((2^64 - 1) / (q - 1)^2) of
+// them (16 for a 30-bit q), and the low and the high 32 bits of every block
+// sum are accumulated separately: each of those grows by less than 2^32 per
+// block, so neither can overflow, and the two are combined into one 128-bit
+// value for a single reduction per output. The block loop is a plain widening
+// multiply-accumulate, which compilers vectorise (umlal on NEON, vpmuludq on
+// AVX2); with a 30-bit q it is about twice as fast on Apple silicon as
+// splitting every product. Above 30 bits a block holds fewer than 8 products
+// and splitting every product is the faster form.
+static void mat_mat_32_portable(const uint32_t *__restrict A,
+                                const uint32_t *__restrict B0,
+                                const uint32_t *__restrict B1,
+                                uint64_t *__restrict out, size_t m, size_t n,
+                                uint64_t q) {
+  const uint128_t max_product = static_cast<uint128_t>(q - 1) * (q - 1);
+  const size_t block = max_product == 0
+      ? n
+      : static_cast<size_t>(std::min<uint128_t>(~uint64_t{0} / max_product, n));
+  const auto b128 = utils::barrett_u128_setup(q);
+  for (size_t i = 0; i < m; ++i) {
+    const uint32_t *Ar = A + i * n;
+    uint64_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+    if (block >= 8) {
+      for (size_t k = 0; k < n; k += block) {
+        const size_t end = std::min(k + block, n);
+        uint64_t t0 = 0, t1 = 0;
+        for (size_t j = k; j < end; ++j) {
+          t0 += static_cast<uint64_t>(Ar[j]) * B0[j];
+          t1 += static_cast<uint64_t>(Ar[j]) * B1[j];
+        }
+        lo0 += static_cast<uint32_t>(t0);
+        hi0 += t0 >> 32;
+        lo1 += static_cast<uint32_t>(t1);
+        hi1 += t1 >> 32;
+      }
+    } else {
       for (size_t k = 0; k < n; ++k) {
         const uint64_t a = Ar[k];
-        const uint64_t p0 = a * static_cast<uint64_t>(B_ptr[2 * k]);
-        const uint64_t p1 = a * static_cast<uint64_t>(B_ptr[2 * k + 1]);
+        const uint64_t p0 = a * B0[k];
+        const uint64_t p1 = a * B1[k];
         lo0 += static_cast<uint32_t>(p0);
         hi0 += p0 >> 32;
         lo1 += static_cast<uint32_t>(p1);
         hi1 += p1 >> 32;
       }
-      const uint128_t s0 = (static_cast<uint128_t>(hi0) << 32) + lo0;
-      const uint128_t s1 = (static_cast<uint128_t>(hi1) << 32) + lo1;
-      C_ptr[2 * i]     = static_cast<uint64_t>(s0 % q);
-      C_ptr[2 * i + 1] = static_cast<uint64_t>(s1 % q);
     }
+    out[2 * i] = utils::barrett_reduce_u128(
+        (static_cast<uint128_t>(hi0) << 32) + lo0, b128);
+    out[2 * i + 1] = utils::barrett_reduce_u128(
+        (static_cast<uint128_t>(hi1) << 32) + lo1, b128);
   }
 }
 
-void level_mat_mat_32(const uint32_t *A_data, const uint32_t *B_data,
-                      uint64_t *out_data, size_t m, size_t n, size_t levels,
-                      uint64_t q) {
+void mat_mat_32(const uint32_t *A, const uint32_t *B, uint64_t *out, size_t m,
+                size_t n, uint64_t q) {
+  // Per-thread scratch for the two columns of B: this runs once per level.
+  thread_local std::vector<uint32_t> B0, B1;
+  B0.resize(n);
+  B1.resize(n);
+  for (size_t k = 0; k < n; ++k) { B0[k] = B[2 * k]; B1[k] = B[2 * k + 1]; }
 #if defined(__AVX512F__)
   // The AVX-512 kernel keeps 16 uint64 partial sums, each of ceil(n/16)
   // products: exact only while ceil(n/16) * (q-1)^2 < 2^64 (n <= 1024 for a
@@ -349,11 +380,19 @@ void level_mat_mat_32(const uint32_t *A_data, const uint32_t *B_data,
   const uint128_t per_lane = (static_cast<uint128_t>(n) + 15) / 16;
   const uint128_t max_product = static_cast<uint128_t>(q - 1) * (q - 1);
   if (per_lane * max_product < (static_cast<uint128_t>(1) << 64)) {
-    std::vector<uint64_t> level_qs(levels, q);
-    level_mat_mat_avx512_safe(A_data, B_data, out_data, m, n, levels,
-                              level_qs.data());
+    mat_mat_avx512_safe(A, B0.data(), B1.data(), out, m, n,
+                        utils::barrett_u128_setup(q));
     return;
   }
 #endif
-  level_mat_mat_32_portable(A_data, B_data, out_data, m, n, levels, q);
+  mat_mat_32_portable(A, B0.data(), B1.data(), out, m, n, q);
+}
+
+void level_mat_mat_32(const uint32_t *A_data, const uint32_t *B_data,
+                      uint64_t *out_data, size_t m, size_t n, size_t levels,
+                      uint64_t q) {
+  for (size_t level = 0; level < levels; ++level) {
+    mat_mat_32(A_data + level * (m * n), B_data + level * (n * 2),
+               out_data + level * (m * 2), m, n, q);
+  }
 }

@@ -56,6 +56,10 @@ class PirTest {
     void test_rlwe_enc();
     void test_barrett();
     void test_secure_rng();
+    // Seeded, bit-packed wire formats: sizes, round trips, rejections.
+    void test_wire();
+    // Shared store against a direct database, including the batch path.
+    void test_shared_store();
 
     // Search (tree_height, num_queries, num_other_dims) for minimum total
     // communication in each (QueryMode, GswSource) combination, given the

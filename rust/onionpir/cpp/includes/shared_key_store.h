@@ -13,20 +13,16 @@
 // as clients come and go.
 //
 // Thread safety: every public method is internally serialized by mu_.
-// However, get_galois_keys / get_gsw_key return `const &` into the
-// internal maps — once they return, the caller-held reference is no
-// longer protected by mu_. The caller MUST keep the keystore stable
-// for the entire lifetime of that reference (no concurrent set_* /
-// remove / eviction that could touch the same client_id). The intended
-// pattern: registration runs on a setup thread, query processing on
-// worker threads; the two never overlap in time, but multiple worker
-// threads CAN run get_* + touch() concurrently against the same client.
+// Lookup returns an immutable std::shared_ptr snapshot, so a caller-held key
+// remains valid even if another thread concurrently overwrites, removes, or
+// LRU-evicts that client_id while a query is running.
 
 #include "bv_keyswitch.h"
 #include "gsw.h"
 
 #include <cstddef>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -51,12 +47,11 @@ public:
     // Register a client's GSW(s) key. The store takes ownership.
     void set_gsw_key(size_t client_id, GSWCt key);
 
-    // Look up keys. Both throw std::out_of_range if the client isn't
-    // registered. Calling these does NOT change LRU order — only
-    // touch() does. (PirServer touches before its query path so the
-    // LRU reflects active clients, not arbitrary lookups.)
-    const bvks::BvGaloisKeys &get_galois_keys(size_t client_id) const;
-    const GSWCt              &get_gsw_key(size_t client_id) const;
+    // Look up keys as immutable ref-counted snapshots. Both throw
+    // std::out_of_range if the client isn't registered. Calling these does
+    // NOT change LRU order — only touch() does.
+    std::shared_ptr<const bvks::BvGaloisKeys> get_galois_keys(size_t client_id) const;
+    std::shared_ptr<const GSWCt>              get_gsw_key(size_t client_id) const;
 
     // True if BOTH key types are registered for this client.
     bool has_client(size_t client_id) const;
@@ -72,8 +67,8 @@ public:
     size_t size() const;
 
 private:
-    std::unordered_map<size_t, bvks::BvGaloisKeys> galois_;
-    std::unordered_map<size_t, GSWCt>              gsw_;
+    std::unordered_map<size_t, std::shared_ptr<const bvks::BvGaloisKeys>> galois_;
+    std::unordered_map<size_t, std::shared_ptr<const GSWCt>>              gsw_;
 
     // LRU bookkeeping: front = MRU, back = LRU. lru_pos_ holds an
     // iterator into lru_order_ for O(1) splice on touch().

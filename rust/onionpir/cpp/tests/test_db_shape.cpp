@@ -120,7 +120,8 @@ void PirTest::test_db_shape() {
   check_valid(1000000, 6, 8);
   BENCH_PRINT("calculate_db_shape unit checks: PASS");
 
-  // End-to-end: genuinely small single-dimension databases.
+  // End-to-end: genuinely small single-dimension databases, the second one
+  // as large as the expansion tree allows (364 when it holds that many).
   run_small_db_e2e(99);
-  run_small_db_e2e(364);
+  run_small_db_e2e(std::min<size_t>(364, size_t{1} << DBConsts::TREE_HEIGHT));
 }

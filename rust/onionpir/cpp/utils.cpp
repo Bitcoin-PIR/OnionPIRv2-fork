@@ -5,15 +5,19 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace {
-// Optional custom 2N-th root for a single (N, q). Set once by
-// utils::register_ntt_root during PirParams construction, then read-only.
-// Used for composite q = q1*q2 since HEXL's default ctor can't search for a
-// root when q is non-prime.
+// Optional custom 2N-th root for a single (N, q). Set by
+// utils::register_ntt_root during PirParams construction. Used for composite
+// q = q1*q2 since HEXL's default ctor can't search for a root when q is
+// non-prime. Guarded by g_custom_mu: several threads may construct their
+// first PirParams at the same time (one worker per database), and a reader
+// must not see one field of a registration without the others.
+std::mutex g_custom_mu;
 size_t g_custom_N = 0;
 uint64_t g_custom_q = 0;
 uint64_t g_custom_root = 0;
@@ -24,9 +28,7 @@ uint64_t g_custom_root = 0;
 // thread holds at most a handful of (N, q) pairs (default config has 1).
 // Most (N, q) used here are prime moduli; HEXL's default ctor searches
 // for a primitive root. Composite q falls back to the registered custom
-// root (`g_custom_*` — written once during PirParams construction, read
-// thereafter; safe under the standard "build server before answering"
-// init order).
+// root (`g_custom_*`), read under its mutex on a cache miss only.
 intel::hexl::NTT &get_ntt(size_t N, uint64_t q) {
   struct Key {
     size_t N; uint64_t q;
@@ -40,15 +42,22 @@ intel::hexl::NTT &get_ntt(size_t N, uint64_t q) {
   thread_local std::unordered_map<Key, std::unique_ptr<intel::hexl::NTT>, Hash> cache;
   auto it = cache.find({N, q});
   if (it != cache.end()) return *it->second;
-  auto ntt = (N == g_custom_N && q == g_custom_q)
-                 ? std::make_unique<intel::hexl::NTT>(N, q, g_custom_root)
-                 : std::make_unique<intel::hexl::NTT>(N, q);
+  uint64_t custom_root = 0;
+  bool custom = false;
+  {
+    std::lock_guard<std::mutex> lock(g_custom_mu);
+    custom = (N == g_custom_N && q == g_custom_q);
+    custom_root = g_custom_root;
+  }
+  auto ntt = custom ? std::make_unique<intel::hexl::NTT>(N, q, custom_root)
+                    : std::make_unique<intel::hexl::NTT>(N, q);
   auto ins = cache.emplace(Key{N, q}, std::move(ntt));
   return *ins.first->second;
 }
 } // namespace
 
 void utils::register_ntt_root(size_t N, uint64_t q, uint64_t root) {
+  std::lock_guard<std::mutex> lock(g_custom_mu);
   if (g_custom_N != 0 &&
       (g_custom_N != N || g_custom_q != q || g_custom_root != root)) {
     throw std::invalid_argument(
@@ -419,6 +428,27 @@ void utils::sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma,
     } else {
       uint64_t abs_e = static_cast<uint64_t>(-e) % q;
       out[i] = (abs_e == 0) ? 0 : (q - abs_e);
+    }
+  }
+}
+
+void utils::sample_gaussian_rns(uint64_t *out, size_t N,
+                                const std::vector<uint64_t> &qs, double sigma,
+                                utils::SecureRng &rng) {
+  std::normal_distribution<double> dist(0.0, sigma);
+  std::vector<int64_t> e(N);
+  for (size_t i = 0; i < N; i++) e[i] = std::llround(dist(rng));
+  for (size_t k = 0; k < qs.size(); k++) {
+    const uint64_t qk = qs[k];
+    uint64_t *out_k = out + k * N;
+    for (size_t i = 0; i < N; i++) {
+      const int64_t v = e[i];
+      if (v >= 0) {
+        out_k[i] = static_cast<uint64_t>(v) % qk;
+      } else {
+        const uint64_t abs_v = static_cast<uint64_t>(-v) % qk;
+        out_k[i] = (abs_v == 0) ? 0 : qk - abs_v;
+      }
     }
   }
 }

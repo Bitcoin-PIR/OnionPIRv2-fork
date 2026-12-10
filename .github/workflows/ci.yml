@@ -1,0 +1,99 @@
+name: CI
+
+# The C++ self-tests and the Rust crate's tests on x86_64, once with the
+# portable shim (what a build without Intel HEXL uses) and once with Intel
+# HEXL (what the production servers use). HEXL picks its NTT kernels from the
+# CPU it runs on, so the HEXL job covers AVX-512 only on a runner that has it;
+# the CPU step prints which one a run got.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x86_64:
+    name: x86_64 (${{ matrix.name }})
+    # GCC 11: HEXL 1.2.6's AVX-512 detection does not build under GCC 13.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: portable shim
+            hexl: 'OFF'
+          - name: Intel HEXL
+            hexl: 'ON'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          if grep -q avx512f /proc/cpuinfo; then echo "AVX-512: yes"; else echo "AVX-512: no"; fi
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+
+      - name: Build Intel HEXL 1.2.6
+        if: matrix.hexl == 'ON'
+        run: |
+          git init --quiet "$RUNNER_TEMP/hexl"
+          git -C "$RUNNER_TEMP/hexl" remote add origin https://github.com/intel/hexl.git
+          # v1.2.6
+          git -C "$RUNNER_TEMP/hexl" fetch --quiet --depth 1 origin 75a60b8cc908fb4c166315dd8b55b2e1ee7faea7
+          git -C "$RUNNER_TEMP/hexl" checkout --quiet --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/hexl" -B "$RUNNER_TEMP/hexl/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHEXL_BENCHMARK=OFF -DHEXL_TESTING=OFF -DHEXL_SHARED_LIB=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/hexl-prefix"
+          cmake --build "$RUNNER_TEMP/hexl/build" --parallel
+          cmake --install "$RUNNER_TEMP/hexl/build"
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/hexl-prefix" >> "$GITHUB_ENV"
+
+      - name: Build the C++ tests
+        run: |
+          cmake -S rust/onionpir -B build -DCMAKE_BUILD_TYPE=Benchmark \
+            -DUSE_HEXL=${{ matrix.hexl }} 2>&1 | tee configure.log
+          cmake --build build --parallel
+
+      - name: Check that the C++ build uses what this job is for
+        run: |
+          if [ "${{ matrix.hexl }}" = ON ]; then
+            grep -q 'HEXL found' configure.log
+          else
+            grep -q 'HEXL disabled' configure.log
+          fi
+
+      - name: C++ self-tests
+        run: scripts/ci-cpp-tests.sh build/Onion-PIR
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Rust crate tests
+        # The repository has no Cargo.lock: the crate's only dependency is
+        # the `cmake` build helper.
+        run: cargo test --release -p onionpir
+
+      - name: Check that the Rust build uses what this job is for
+        run: |
+          cache=$(ls target/release/build/onionpir-*/out/build/CMakeCache.txt | head -n 1)
+          grep '^HEXL_DIR' "$cache" || true
+          if [ "${{ matrix.hexl }}" = ON ]; then
+            grep -q '^HEXL_DIR:PATH=.*hexl-prefix' "$cache"
+          else
+            ! grep -q '^HEXL_DIR:PATH=.*hexl' "$cache"
+          fi

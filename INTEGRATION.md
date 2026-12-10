@@ -469,7 +469,7 @@ time `DBConsts::DB_SIZE_MB`-derived default; pass a non-zero value to
 override.
 
 The lattice config (`PolyDegree`, `PlainMod`, `L_EP`, `L_KEY`, `L_KS`,
-`TREE_HEIGHT`, `FST_DIM_POW2`, `NoiseStdDev`) stays compile-time
+`TREE_HEIGHT`, `SHAPE_COST_*`, `NoiseStdDev`) stays compile-time
 constexpr — only `target_num_pt` moves runtime.
 
 ### When this matters
@@ -520,9 +520,12 @@ with a different `num_entries`. Either:
   still runs at the full shape. Pick this only when you can't agree on
   shape at the client (rare).
 
-### `calculate_db_shape` rounds up
+### `calculate_db_shape` minimizes per-query cost
 
-The shape calculator picks a matmul-friendly `(fst_dim_sz, num_dims)`,
-so `params_info(N).num_plaintexts` may exceed `N`. Treat `N` as a
+`utils::calculate_db_shape` searches exact single-dimension sizing and
+16-aligned first dimensions (`16 * k`, matching 64-byte cache lines and
+16-element SIMD blocks) to minimize total key-switch + external-product +
+first-dimension matmul work within the `2^TREE_HEIGHT` expansion tree.
+`params_info(N).num_plaintexts` may therefore exceed `N`. Treat `N` as a
 floor on the bin count; read `params_info()` after construction to see
 the actual shape you got.

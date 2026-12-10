@@ -69,7 +69,7 @@ fn main() {
     let id = params_id();
     let (l_ep, height) = (param(&id, "l_ep"), param(&id, "tree_height"));
     println!("{id}");
-    println!("entries   num_pt  fst  other  dims  key_sw  ext_prod   ms/query (min of {reps})");
+    println!("entries   num_pt  fst  other  dims  key_sw  conv_ep  mux_row   ms/query (min of {reps})");
 
     let mut rows = Vec::new();
     let mut times = Vec::new();
@@ -79,7 +79,8 @@ fn main() {
         let dims = 1 + if other > 1 { 64 - (other - 1).leading_zeros() as u64 } else { 0 };
         let leaves = fst + l_ep * (dims - 1);
         let key_switches: u64 = (1..=height).map(|j| leaves.div_ceil(1 << j)).sum();
-        let ext_products = l_ep * (dims - 1) + other - 1;
+        let conv_ep = l_ep * (dims - 1);
+        let mux_rows = other - 1;
 
         let mut server = Server::new(entries);
         server.gen_data(&[0]);
@@ -96,23 +97,23 @@ fn main() {
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
         }
         println!(
-            "{entries:>7} {:>8} {fst:>4} {other:>6} {dims:>5} {key_switches:>7} {ext_products:>9} {best:>10.2}",
+            "{entries:>7} {:>8} {fst:>4} {other:>6} {dims:>5} {key_switches:>7} {conv_ep:>8} {mux_rows:>8} {best:>10.2}",
             info.num_plaintexts
         );
-        rows.push(vec![key_switches as f64, ext_products as f64, info.num_plaintexts as f64, 1.0]);
+        rows.push(vec![key_switches as f64, conv_ep as f64, mux_rows as f64, info.num_plaintexts as f64]);
         times.push(best);
     }
 
     if rows.len() >= 6 {
         let fit = least_squares(&rows, &times);
         println!(
-            "fit: key switch {:.3} ms, external product {:.3} ms, first dimension {:.2} us per plaintext, constant {:.2} ms",
+            "fit: key switch {:.3} ms, conv ext. prod. {:.3} ms, other-dim row {:.3} ms, first dim {:.2} us/pt",
             fit[0],
             fit[1],
-            fit[2] * 1e3,
-            fit[3]
+            fit[2],
+            fit[3] * 1e3,
         );
-        println!("key switch / external product = {:.2}", fit[0] / fit[1]);
+        println!("key switch / conv ext. prod. = {:.2}, other-dim row / conv ext. prod. = {:.2}", fit[0] / fit[1], fit[2] / fit[1]);
         let worst = rows
             .iter()
             .zip(&times)

@@ -1,15 +1,21 @@
 //! End-to-end PIR round-trip via the Rust crate.
 //!
-//! Run with `--test-threads=1` (or via `cargo test -- --test-threads=1`). The
-//! native engine keeps unsynchronized static state (NTT object cache, timer
-//! logger), so two tests running in parallel can hit a SIGTRAP. Serial
-//! execution is the only correct way to run this suite.
+//! The tests run on a database of `TEST_ENTRIES` plaintexts, 64 MiB in NTT
+//! form, so the suite runs in parallel on a small machine. The compile-time
+//! default shape (`Server::new(TEST_ENTRIES)`) is a database of 3 GiB of data and takes
+//! about 13 GiB per server; `default_shape_roundtrip` covers it and is
+//! ignored unless asked for (`cargo test -- --ignored`).
 
 use onionpir::{params_info, Client, KeyStore, QueryQueue, QueryStatus, Server};
 
-#[test]
-fn pir_roundtrip() {
-    let info = params_info(0);
+/// Plaintexts of the database most tests use: several rows of the first
+/// dimension and several further dimensions.
+const TEST_ENTRIES: u64 = 2_000;
+
+/// Queries against a server of `entries` plaintexts (0: the compile-time
+/// default shape) decrypt to the plaintexts the server recorded.
+fn roundtrip(entries: u64) {
+    let info = params_info(entries);
     println!(
         "Params: N={} K={} num_pt={} fst_dim={} other_dim={}",
         info.poly_degree, info.rns_mod_count, info.num_plaintexts,
@@ -18,12 +24,12 @@ fn pir_roundtrip() {
 
     let targets: Vec<u64> = vec![0, 1, 7, 42, info.num_plaintexts - 1];
 
-    let mut server = Server::new(0);
+    let mut server = Server::new(entries);
     server.gen_data(&targets);
 
     let mut failures = 0;
     for &pt_idx in &targets {
-        let client = Client::new(0);
+        let client = Client::new(entries);
         let client_id = client.id();
 
         let galois = client.galois_keys();
@@ -46,6 +52,19 @@ fn pir_roundtrip() {
     assert_eq!(failures, 0, "{} of {} queries failed", failures, targets.len());
 }
 
+#[test]
+fn pir_roundtrip() {
+    roundtrip(TEST_ENTRIES);
+}
+
+/// The compile-time default shape: 3 GiB of data, about 13 GiB of memory and
+/// several minutes.
+#[test]
+#[ignore = "builds the 3 GiB default database"]
+fn default_shape_roundtrip() {
+    roundtrip(0);
+}
+
 /// Build a server, query for the golden plaintext, persist its DB, then
 /// reconstruct fresh servers from the file (and from a borrowed buffer) and
 /// verify the PIR response matches the golden plaintext on both paths.
@@ -59,9 +78,9 @@ fn db_save_load_roundtrip() {
     // Step 1: generate a DB, query for pt_idx, save the DB. The result is the
     // golden plaintext: every other load path must reproduce it.
     let golden = {
-        let mut s = Server::new(0);
+        let mut s = Server::new(TEST_ENTRIES);
         s.gen_data(&[pt_idx]);
-        let c = Client::new(0);
+        let c = Client::new(TEST_ENTRIES);
         s.set_galois_keys(c.id(), &c.galois_keys());
         s.set_gsw_key(c.id(), &c.gsw_key());
         let q = c.generate_query(pt_idx);
@@ -75,9 +94,9 @@ fn db_save_load_roundtrip() {
 
     // Step 2: file-load path. NO gen_data — load_db is the only data source.
     {
-        let mut s = Server::new(0);
+        let mut s = Server::new(TEST_ENTRIES);
         assert!(s.load_db(tmp), "load_db failed");
-        let c = Client::new(0);
+        let c = Client::new(TEST_ENTRIES);
         s.set_galois_keys(c.id(), &c.galois_keys());
         s.set_gsw_key(c.id(), &c.gsw_key());
         let q = c.generate_query(pt_idx);
@@ -89,11 +108,11 @@ fn db_save_load_roundtrip() {
     // it. `bytes` must outlive the server.
     let bytes = std::fs::read(&tmp_path).expect("read saved DB");
     {
-        let mut s = Server::new(0);
+        let mut s = Server::new(TEST_ENTRIES);
         // SAFETY: `bytes` outlives `s` (both end at the closing brace).
         assert!(unsafe { s.load_db_from_borrowed(&bytes) },
                 "load_db_from_borrowed failed");
-        let c = Client::new(0);
+        let c = Client::new(TEST_ENTRIES);
         s.set_galois_keys(c.id(), &c.galois_keys());
         s.set_gsw_key(c.id(), &c.gsw_key());
         let q = c.generate_query(pt_idx);
@@ -111,12 +130,12 @@ fn db_save_load_roundtrip() {
 #[test]
 fn client_secret_key_roundtrip() {
     let pt_idx: u64 = 33;
-    let mut server = Server::new(0);
+    let mut server = Server::new(TEST_ENTRIES);
     server.gen_data(&[pt_idx]);
 
     // Step 1: register the original client's keys on the server, query, drop.
     let (original_id, sk_bytes, golden) = {
-        let c = Client::new(0);
+        let c = Client::new(TEST_ENTRIES);
         let id = c.id();
         let sk = c.export_secret_key();
         assert!(!sk.is_empty(), "exported sk should be non-empty");
@@ -130,7 +149,7 @@ fn client_secret_key_roundtrip() {
 
     // Step 2: rebuild a client from the exported sk and the same id. The
     // server's registered galois/gsw keys still resolve under `original_id`.
-    let restored = Client::from_secret_key(0, original_id, &sk_bytes)
+    let restored = Client::from_secret_key(TEST_ENTRIES, original_id, &sk_bytes)
         .expect("from_secret_key must accept its own exported bytes");
     assert_eq!(restored.id(), original_id, "id must round-trip");
 
@@ -146,13 +165,13 @@ fn client_secret_key_roundtrip() {
 /// returns the same pattern. Exercises the production-mode chunked-build path.
 #[test]
 fn push_plaintexts_roundtrip() {
-    let info = params_info(0);
+    let info = params_info(TEST_ENTRIES);
     let n = info.poly_degree as usize;
     let pt_mod_bits = 14u64; // pessimistic — log(t) varies by config, but our
                              // patterns are all small so they fit any t.
     let pt_idx: u64 = 17;
 
-    let mut server = Server::new(0);
+    let mut server = Server::new(TEST_ENTRIES);
 
     // Step 1: fill the DB with random data so all the matmul scaffolding is in
     // place. record pt_idx so we have a starting point for the comparison.
@@ -169,7 +188,7 @@ fn push_plaintexts_roundtrip() {
     // Step 3: query, decrypt, and confirm the recovered plaintext matches the
     // payload we just pushed. We compare against the server's recorded copy
     // (re-recorded on push because we passed pt_idx in record_indices).
-    let c = Client::new(0);
+    let c = Client::new(TEST_ENTRIES);
     server.set_galois_keys(c.id(), &c.galois_keys());
     server.set_gsw_key(c.id(), &c.gsw_key());
     let q = c.generate_query(pt_idx);
@@ -204,7 +223,7 @@ fn shared_key_store_two_servers() {
     let pt_idx_b: u64 = 17;
 
     let store = KeyStore::new();
-    let client = Client::new(0);
+    let client = Client::new(TEST_ENTRIES);
     let id = client.id();
 
     // One-time key registration on the store. Both servers will use it.
@@ -215,7 +234,7 @@ fn shared_key_store_two_servers() {
 
     // Server A — gen its own DB, attach the shared store, answer a query.
     let golden_a = {
-        let mut a = Server::new(0);
+        let mut a = Server::new(TEST_ENTRIES);
         a.gen_data(&[pt_idx_a]);
         // SAFETY: `store` outlives `a` (the inner block).
         unsafe { a.set_key_store(Some(&store)); }
@@ -226,7 +245,7 @@ fn shared_key_store_two_servers() {
 
     // Server B — independent DB, same store, different query index.
     let golden_b = {
-        let mut b = Server::new(0);
+        let mut b = Server::new(TEST_ENTRIES);
         b.gen_data(&[pt_idx_b]);
         unsafe { b.set_key_store(Some(&store)); }
         let q = client.generate_query(pt_idx_b);
@@ -256,10 +275,10 @@ fn shared_key_store_two_servers() {
 fn query_queue_roundtrip() {
     let targets: Vec<u64> = vec![3, 11, 25, 88];
 
-    let mut server = Server::new(0);
+    let mut server = Server::new(TEST_ENTRIES);
     server.gen_data(&targets);
 
-    let client = Client::new(0);
+    let client = Client::new(TEST_ENTRIES);
     let id = client.id();
     server.set_galois_keys(id, &client.galois_keys());
     server.set_gsw_key(id, &client.gsw_key());
@@ -276,8 +295,8 @@ fn query_queue_roundtrip() {
         tickets.push(queue.submit(id, q).expect("submit returned 0"));
     }
 
-    // Poll until all reach Done (or timeout). Each query takes ~500 ms in
-    // the scalar-shim default config; budget 30 s to be safe.
+    // Poll until all reach Done (or timeout). A query takes well under a
+    // second on this database; budget 30 s to be safe.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut bytes_by_ticket: std::collections::HashMap<u64, Vec<u8>> =
         std::collections::HashMap::new();

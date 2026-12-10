@@ -45,7 +45,7 @@ typedef unsigned __int128 uint128_t;
 //   expansion tree of height 8 (first dimension 128).
 #define CONFIG_N4096_K1_COMP     9
 #ifndef ACTIVE_CONFIG
-#define ACTIVE_CONFIG CONFIG_N4096_K2_PQ80
+#define ACTIVE_CONFIG CONFIG_N4096_K1_COMP
 #endif
 
 namespace DBConsts {

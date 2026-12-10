@@ -62,8 +62,8 @@ Server response : two polynomials under small_q, bit-packed
 ```
 
 Every size is fixed by the parameter set; read them with `onion_wire_sizes()`
-(Rust: `wire_sizes()`). For `CONFIG_N4096_K1_COMP`: query 30,752 bytes,
-Galois keys 3,194,912, RGSW key 430,112, response 24,576.
+(Rust: `wire_sizes()`). For the default `CONFIG_N4096_K1_COMP`: query 30,752
+bytes, Galois keys 3,194,912, RGSW key 430,112, response 24,576.
 
 A blob with another length, a coefficient that is not below its modulus or
 non-zero padding is rejected: the `set_*_keys` calls return 0 and store
@@ -231,12 +231,12 @@ End-to-end example: [tests/integration.rs `push_plaintexts_roundtrip`](rust/onio
 Pick a config at build time via `-DACTIVE_CONFIG=...` on the CMake line, or,
 for the Rust crate, with the environment variable `ONIONPIR_ACTIVE_CONFIG`
 (`ONIONPIR_ACTIVE_CONFIG=CONFIG_N2048_K1 cargo build`). Default is
-`CONFIG_N4096_K2_PQ80`. Two builds interoperate, and can share preprocessed
+`CONFIG_N4096_K1_COMP`. Two builds interoperate, and can share preprocessed
 tables, exactly when `onion_params_id()` returns the same string.
 
 | Config | N | Plain mod | log Q | Bytes / plaintext | Notes |
 |---|---|---|---|---|---|
-| `CONFIG_N4096_K1_COMP` | 4096 | 16 | 60 (= 30+30) | **7680** | sigma 3.19, expansion tree of height 8 (first dimension 128), centred plaintexts. |
+| `CONFIG_N4096_K1_COMP` (default) | 4096 | 16 | 60 (= 30+30) | **7680** | sigma 3.19, expansion tree of height 8 (first dimension 128), centred plaintexts. |
 | `CONFIG_N2048_K1` | 2048 | 14 | 60 | **3328** | Production-tested. Security ~110-bit classical per LWE estimator. |
 | `CONFIG_N2048_K1_COMP` | 2048 | 13 | 58 (= 29+29) | 3072 | Composite-first-dim 32×32→64 fast path. Closest to 128-bit at N=2048. |
 | `CONFIG_N2048_K2_MP` | 2048 | 10 | 58 (CRT) | 2304 | Multi-precision K=2. |

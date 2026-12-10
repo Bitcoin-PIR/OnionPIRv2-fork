@@ -19,6 +19,7 @@ typedef unsigned __int128 uint128_t;
 //   CONFIG_N2048_K1_COMP   K=1 composite split (q1*q2 ≈ 2^58, 29+29).
 //   CONFIG_N2048_K2_MP     K=2, N=2048, log Q ≈ 58.
 //   CONFIG_N4096_K2_MP     K=2, N=4096, log Q ≈ 120.
+//   CONFIG_N4096_K1_COMP   K=1 composite split (q1*q2 < 2^60, 30+30), N=4096.
 #define CONFIG_N2048_K1          0
 #define CONFIG_N2048_K2_MP       1
 #define CONFIG_N4096_K2_MP       2
@@ -38,6 +39,11 @@ typedef unsigned __int128 uint128_t;
 #define CONFIG_N4096_K2_PQ       6
 #define CONFIG_N4096_K2_PQ84     7
 #define CONFIG_N4096_K2_PQ80     8
+// N=4096 with a 60-bit composite modulus (two 30-bit primes): the first
+// dimension multiplies 32-bit residues, everything else sees one modulus.
+//   log Q = 60, sigma = 3.19, PlainMod = 16 (15 bits per coefficient, 7680 B),
+//   expansion tree of height 8 (first dimension 128).
+#define CONFIG_N4096_K1_COMP     9
 #ifndef ACTIVE_CONFIG
 #define ACTIVE_CONFIG CONFIG_N4096_K2_PQ80
 #endif
@@ -60,6 +66,18 @@ namespace DBConsts {
   // matmul work; pow-2 keeps matmul cheap at the cost of more dims.
   constexpr bool FST_DIM_POW2 = true;
 
+  // Bits of room the signed gadget decomposition has above the modulus:
+  // l digits of ceil(width / l) bits each cover l * ceil(width / l) bits.
+  // Digits lie in [-B/2, B/2), so a value near +q/2 needs a carry out of the
+  // top digit unless B^l >= 2q, that is unless this is at least 1. Without the
+  // room the decomposition is off by B^l mod q. For the 60-bit prime
+  // 2^60 - 16383 that is 16383, below the other noise; for the product of the
+  // two 30-bit primes of CONFIG_N4096_K1_COMP it is about 2^47, and the
+  // response decrypts wrongly.
+  constexpr size_t gadget_carry_bits(size_t width, size_t l) {
+    return l * ((width + l - 1) / l) - width;
+  }
+
   // ==========================================================================
   // Per-config constants
   // ==========================================================================
@@ -76,6 +94,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 1> RnsMods = {60};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N2048_K1_COMP
   // K=1 composite: pipeline sees single q ≈ 2^58 (= q1*q2 with q1, q2 ~ 2^29).
@@ -93,6 +112,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 1> RnsMods = {58};
   constexpr bool CompositeFirstDim = true;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {29, 29};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N2048_K2_MP
   // K=2, N=2048. Single CRT-composed gadget of base B = 2^(58/l).
@@ -106,6 +126,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 2> RnsMods = {29, 29};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N4096_K2_MP
   // K=2 at N=4096. Total log Q ≈ 120 — fits in uint128 (MP gadget). With
@@ -121,6 +142,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 2> RnsMods = {60, 60};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N2048_K1_PQ
   // Candidate A: 128-bit HE Std boundary at N=2048 with sigma=3.19 (log Q = 54).
@@ -135,6 +157,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 1> RnsMods = {54};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N4096_K1_PQ
   // Candidate B: K=1 at N=4096 with log Q = 60, sigma = 3.19 (>185b PQ Core-SVP).
@@ -149,6 +172,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 1> RnsMods = {60};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N4096_K2_PQ
   // Candidate C: K=2 at N=4096 with log Q = 109 (54+55), sigma = 3.19
@@ -163,6 +187,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 2> RnsMods = {54, 55};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N4096_K2_PQ84
   // Candidate D1: K=2 at N=4096 with log Q = 84 (42+42), sigma = 3.19
@@ -177,6 +202,7 @@ namespace DBConsts {
   constexpr std::array<size_t, 2> RnsMods = {42, 42};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
 
 #elif ACTIVE_CONFIG == CONFIG_N4096_K2_PQ80
   // Candidate D2: K=2 at N=4096 with log Q = 80 (40+40), sigma = 3.19
@@ -191,10 +217,38 @@ namespace DBConsts {
   constexpr std::array<size_t, 2> RnsMods = {40, 40};
   constexpr bool CompositeFirstDim = false;
   constexpr std::array<size_t, 2> FirstDimRNSMods = {0, 0};
+  constexpr bool CenterPlaintext = false;
+
+#elif ACTIVE_CONFIG == CONFIG_N4096_K1_COMP
+  // N=4096, q = q1*q2 with two 30-bit primes, sigma = 3.19.
+  //   L_EP = L_KEY = 7: 7 digits of 9 bits cover 63 bits, 3 above the modulus.
+  //   L_KS = 13: digits of 60/13 + 1 = 5 bits.
+  //   TREE_HEIGHT = 8: first dimension 128. The expansion and the first
+  //   dimension add less noise than with 10, and the expansion visits about a
+  //   third of the nodes.
+  //   SmallQWidth = 24: log t + 9 bits kept in the response.
+  constexpr size_t PolyDegree   = 4096;
+  constexpr size_t L_EP         = 7;
+  constexpr size_t L_KEY        = 7;
+  constexpr size_t L_KS         = 13;
+  constexpr size_t TREE_HEIGHT  = 8;
+  constexpr size_t PlainMod     = 16;
+  constexpr size_t SmallQWidth  = 24;
+  constexpr std::array<size_t, 1> RnsMods = {60};
+  constexpr bool CompositeFirstDim = true;
+  constexpr std::array<size_t, 2> FirstDimRNSMods = {30, 30};
+  constexpr bool CenterPlaintext = true;
 
 #else
   #error "Unknown ACTIVE_CONFIG"
 #endif
+
+  // CenterPlaintext: store each plaintext coefficient v in [0, t) as its
+  // centred representative (v - t when v > t/2) before the NTT. The first
+  // dimension multiplies the query noise by the plaintext, so the smaller
+  // magnitudes halve that noise; the decrypted value mod t is the same. It
+  // changes the preprocessed table, so configurations with deployed tables
+  // keep it off.
 
 
   // Max bit-width among ciphertext moduli.
@@ -214,6 +268,31 @@ namespace DBConsts {
   // Composite split is only meaningful for the single-mod (K=1) view.
   static_assert(!CompositeFirstDim || RnsMods.size() == 1,
                 "CompositeFirstDim requires a single composite ct modulus");
+
+  // The two limbs of a composite modulus must fit the 32-bit first-dimension
+  // kernels, and their product must be the modulus the rest of the pipeline
+  // sees.
+  static_assert(!CompositeFirstDim ||
+                    (FirstDimRNSMods[0] <= 32 && FirstDimRNSMods[1] <= 32 &&
+                     FirstDimRNSMods[0] + FirstDimRNSMods[1] == RnsMods[0]),
+                "FirstDimRNSMods must be two limbs of at most 32 bits that add up to RnsMods[0]");
+
+  // A composite modulus is never within a few bits of a power of two, so its
+  // signed decompositions need the carry room (see gadget_carry_bits). The
+  // key-switching base, floor(width / L_KS) + 1 bits, always has it.
+  static_assert(!CompositeFirstDim ||
+                    (gadget_carry_bits(RnsMods[0], L_EP) >= 1 &&
+                     gadget_carry_bits(RnsMods[0], L_KEY) >= 1),
+                "L_EP and L_KEY must leave a carry bit above a composite modulus");
+
+  // Stack buffers of the decompositions (gsw.cpp, bv_keyswitch.cpp).
+  constexpr size_t MaxGadgetLen = 16;
+  static_assert(L_EP <= MaxGadgetLen && L_KEY <= MaxGadgetLen && L_KS <= MaxGadgetLen,
+                "gadget lengths above MaxGadgetLen overflow the digit buffers");
+
+  // Centring is implemented for the single-modulus paths only.
+  static_assert(!CenterPlaintext || RnsMods.size() == 1,
+                "CenterPlaintext requires a single ct modulus");
 
 } // namespace DBConsts
 

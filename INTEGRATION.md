@@ -35,26 +35,43 @@ some of the failures are silent (wrong-but-decodable answers).
 `CPirParamsInfo` → `OnionPirParamsInfo`, with a new `rns_mod_count` field
 between `poly_degree` and `coeff_val_cnt`.
 
-### 1.2 Wire formats — all hand-rolled little-endian now
+### 1.2 Wire formats
 
-SEAL's `Serializable` bytes are gone. Everything is plain LE:
+Queries and keys are seeded and bit-packed (since `wire=2`, see
+`onion_params_id`). The second polynomial of every ciphertext the client
+uploads is its uniform mask; the client derives all masks of a blob from one
+public 32-byte seed and sends the seed instead (OnionPIRv2, Sections 3.3 and
+3.4). Each remaining coefficient takes the bit length of its modulus instead
+of 64 bits.
 
 ```
-RlweCt (query)   : [u32 ntt_form][u32 poly_size][u64 c0[…]][u64 c1[…]]
-BvGaloisKeys     : [u32 num_keys]
-                   per key:  [u32 galois_k][u32 num_cts][u32 poly_size]
-                   per ct:   [u64 a[…]][u64 b[…]]
-GSWCt            : [u32 num_rows][u32 row_size]
-                   per row:  [u64 row[…]]
-Plaintext        : [u32 N][u64 coeff_0]…[u64 coeff_{N-1}]
-Secret key       : [u32 word_count][u64 sk_words[…]]
-Server response  : bit-packed via PirServer::save_resp_to_stream
-                   (unchanged interface; format is internal)
+query        : seed[32] || pack(c0)                       coefficient form
+Galois keys  : seed[32] || pack(b[i][j])  key i = 0..TREE_HEIGHT-1 (element N/2^i + 1),
+                                          digit j = 0..L_KS-1       NTT form
+RGSW key     : seed[32] || pack(c0[r])    row r = 0..2*L_KEY-1      NTT form
+pack(poly)   : limb after limb, bit_length(q_k - 1) bits per coefficient,
+               least significant bit first, zero-padded to a whole byte
+mask         : ChaCha20 (RFC 8439), key = seed, nonce = (stream, row, limb) as
+               three LE u32 (stream: 1 query, 2 Galois keys, 3 RGSW key),
+               counter 0; LE u64 words masked to bit_length(q_k - 1) bits,
+               kept when below q_k
+Plaintext    : [u32 N][u64 coeff_0]…[u64 coeff_{N-1}]
+Secret key   : [u32 word_count][u64 sk_words[…]]          never sent to a server
+Server response : two polynomials under small_q, bit-packed
+                  (PirServer::save_resp_to_stream)
 ```
 
-Anything previously persisted under SEAL serialization (galois keys, GSW
-keys, secret keys, recorded queries / responses) is no longer parseable.
-Re-key every client.
+Every size is fixed by the parameter set; read them with `onion_wire_sizes()`
+(Rust: `wire_sizes()`). For `CONFIG_N4096_K1_COMP`: query 30,752 bytes,
+Galois keys 3,194,912, RGSW key 430,112, response 24,576.
+
+A blob with another length, a coefficient that is not below its modulus or
+non-zero padding is rejected: the `set_*_keys` calls return 0 and store
+nothing, `answer_query` returns an empty buffer. Blobs of the earlier format
+(raw `u64`, both polynomials) are rejected by their length. Re-key every
+client.
+
+`cpp/includes/wire.h` and `cpp/includes/mask_seed.h` are the reference.
 
 ### 1.3 Preprocessed DB format changed
 
@@ -105,7 +122,7 @@ used at push time.
 
 ### 1.6 Wire-format helpers
 
-The serializers / deserializers live in `src/onion_ffi.cpp`. If you need to
+The serializers / deserializers live in `cpp/wire.cpp`. If you need to
 interop without going through the FFI (e.g., decoding bytes in TypeScript),
 reproduce the formats above byte-for-byte.
 
@@ -156,12 +173,24 @@ Many servers share one NTT-expanded backing store; each server keeps its own
 `index_table` mapping `pt_id` → physical entry in the store. Memory scales
 with one shared DB + N small `u32` index tables instead of N full DBs.
 
-Constraints today:
-* `CONFIG_N2048_K1` only (composite-first-dim configs refuse the attach).
+The store is `store[level * shared_num_entries + entry]`, `coeff_val_cnt`
+levels, one `u64` per element. With a composite first dimension the `u64`
+holds both limbs of the coefficient (`c mod q1` in the low 32 bits, `c mod q2`
+in the high 32 bits), so the gather reads one stream; this is not the layout
+`save_db` writes. Build the store with `onion_ntt_into_shared_store` (Rust:
+`ntt_into_shared_store`): it needs no server, and the store can be a
+memory-mapped file filled in any order.
+
+Constraints:
 * `index_table.len()` must equal `params_info().num_plaintexts`.
+* Every index must be below `shared_num_entries` (checked on attach).
 * Caller-owned buffers must outlive every server attached.
 
-End-to-end example: [tests/integration.rs `shared_database_identity_index_table`](rust/onionpir/tests/integration.rs).
+Batch path: `prepare_query` on each server, `shared_first_dim` once over all
+of them (one pass over the store, split over threads by level range), then
+`finish_query` on each. The responses are the bytes `answer_query` returns.
+
+End-to-end example: [tests/integration.rs `shared_database_and_batch_path`](rust/onionpir/tests/integration.rs).
 
 ### 2.4 Client secret-key export / import
 
@@ -181,6 +210,8 @@ End-to-end example: [tests/integration.rs `client_secret_key_roundtrip`](rust/on
 server.save_db(path)             → bool
 server.load_db(path)             → bool
 unsafe { server.load_db_from_borrowed(&bytes) } → bool   // zero-copy alias
+server.db_blob_len()             → u64
+server.save_db_to_buffer(&mut bytes) → bool   // same bytes as save_db, no file
 ```
 
 End-to-end example: [tests/integration.rs `db_save_load_roundtrip`](rust/onionpir/tests/integration.rs).
@@ -197,12 +228,16 @@ End-to-end example: [tests/integration.rs `push_plaintexts_roundtrip`](rust/onio
 
 ## 3. Build configuration
 
-Pick a config at build time via `-DACTIVE_CONFIG=...` on the CMake line or by
-threading it through `rust/onionpir/build.rs`. Default is `CONFIG_N2048_K1`.
+Pick a config at build time via `-DACTIVE_CONFIG=...` on the CMake line, or,
+for the Rust crate, with the environment variable `ONIONPIR_ACTIVE_CONFIG`
+(`ONIONPIR_ACTIVE_CONFIG=CONFIG_N2048_K1 cargo build`). Default is
+`CONFIG_N4096_K2_PQ80`. Two builds interoperate, and can share preprocessed
+tables, exactly when `onion_params_id()` returns the same string.
 
 | Config | N | Plain mod | log Q | Bytes / plaintext | Notes |
 |---|---|---|---|---|---|
-| `CONFIG_N2048_K1` (default) | 2048 | 14 | 60 | **3328** | Production-tested. Security ~110-bit classical per LWE estimator. |
+| `CONFIG_N4096_K1_COMP` | 4096 | 16 | 60 (= 30+30) | **7680** | sigma 3.19, expansion tree of height 8 (first dimension 128), centred plaintexts. |
+| `CONFIG_N2048_K1` | 2048 | 14 | 60 | **3328** | Production-tested. Security ~110-bit classical per LWE estimator. |
 | `CONFIG_N2048_K1_COMP` | 2048 | 13 | 58 (= 29+29) | 3072 | Composite-first-dim 32×32→64 fast path. Closest to 128-bit at N=2048. |
 | `CONFIG_N2048_K2_MP` | 2048 | 10 | 58 (CRT) | 2304 | Multi-precision K=2. |
 | `CONFIG_N4096_K2_MP` | 4096 | 40 | 120 | **19968** (~19.5 KB) | Biggest bins, ~2× server cost, proper ≥128-bit security. |
@@ -301,6 +336,8 @@ OnionServerHandle  onion_server_new(uint64_t num_entries);
 
 // Params
 OnionPirParamsInfo onion_params_info(uint64_t num_entries);
+OnionBuf           onion_params_id(void);     // parameter-set identity, ASCII
+OnionWireSizes     onion_wire_sizes(void);    // query / keys / response bytes
 
 // Client: key generation + query + decrypt
 OnionBuf  onion_client_galois_keys(OnionClientHandle);
@@ -318,16 +355,22 @@ int  onion_server_push_plaintexts(OnionServerHandle, const uint64_t*, uint64_t, 
 int  onion_server_save_db(OnionServerHandle, const char*);
 int  onion_server_load_db(OnionServerHandle, const char*);
 int  onion_server_load_db_from_borrowed(OnionServerHandle, const uint8_t*, size_t);
+uint64_t onion_server_db_blob_len(OnionServerHandle);
+int  onion_server_save_db_to_buffer(OnionServerHandle, uint8_t*, size_t);
 
-// Server: client keys + query
-void     onion_server_set_galois_keys(OnionServerHandle, uint64_t, const uint8_t*, size_t);
-void     onion_server_set_gsw_key   (OnionServerHandle, uint64_t, const uint8_t*, size_t);
+// Server: client keys + query (the setters return 0 for a malformed blob)
+int      onion_server_set_galois_keys(OnionServerHandle, uint64_t, const uint8_t*, size_t);
+int      onion_server_set_gsw_key   (OnionServerHandle, uint64_t, const uint8_t*, size_t);
 OnionBuf onion_server_answer_query  (OnionServerHandle, uint64_t, const uint8_t*, size_t);
 
 // Multi-tenant
 OnionKeyStoreHandle onion_key_store_new(void);
 void onion_server_set_key_store(OnionServerHandle, OnionKeyStoreHandle);
 int  onion_server_set_shared_database(OnionServerHandle, const uint64_t*, uint64_t, const uint32_t*, uint64_t);
+int  onion_ntt_into_shared_store(uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t);
+OnionPreparedHandle onion_server_prepare_query(OnionServerHandle, uint64_t, const uint8_t*, size_t);
+int      onion_server_shared_first_dim_levels(const OnionServerHandle*, const OnionPreparedHandle*, size_t, size_t, size_t);
+OnionBuf onion_server_finish_query(OnionServerHandle, OnionPreparedHandle);
 
 // Async
 OnionQueueHandle onion_queue_new(OnionServerHandle);

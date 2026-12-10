@@ -77,14 +77,20 @@ public final class OnionPirServer implements AutoCloseable {
         return OnionPir.bufToBytes(LIB.onion_server_get_original_plaintext(handle, ptIdx));
     }
 
-    /** Register a client's serialized BV galois keys. */
-    public void setGaloisKeys(long clientId, byte[] data) {
-        LIB.onion_server_set_galois_keys(handle, clientId, data, data.length);
+    /**
+     * Register a client's serialized BV galois keys.
+     * @return {@code false}, storing nothing, if the blob is malformed.
+     */
+    public boolean setGaloisKeys(long clientId, byte[] data) {
+        return LIB.onion_server_set_galois_keys(handle, clientId, data, data.length) != 0;
     }
 
-    /** Register a client's serialized GSW(s) key. */
-    public void setGswKey(long clientId, byte[] data) {
-        LIB.onion_server_set_gsw_key(handle, clientId, data, data.length);
+    /**
+     * Register a client's serialized GSW(s) key.
+     * @return {@code false}, storing nothing, if the blob is malformed.
+     */
+    public boolean setGswKey(long clientId, byte[] data) {
+        return LIB.onion_server_set_gsw_key(handle, clientId, data, data.length) != 0;
     }
 
     /** Run a PIR query and return the bit-packed response. */
@@ -139,10 +145,13 @@ public final class OnionPirServer implements AutoCloseable {
      * Frees this server's own DB buffer; subsequent queries gather via the
      * index table on each call.
      *
-     * <p>{@code store} layout: {@code [level * sharedNumEntries + entryId]}.
-     * This is what {@link #saveDb(String)} writes after the 48-byte header.
-     * {@code indexTable.length} must equal
-     * {@code OnionPir.paramsInfo(0).numPlaintexts}.
+     * <p>{@code store} layout: {@code [level * sharedNumEntries + entryId]},
+     * as written by {@link OnionPir#nttIntoSharedStore}. With a composite
+     * first dimension (the {@code *_COMP} configurations) each value holds both
+     * limbs of a coefficient, which is not what {@link #saveDb(String)} writes.
+     * {@code indexTable.length} must equal the server's
+     * {@code numPlaintexts}, and every index must be below
+     * {@code sharedNumEntries}.
      *
      * <p>The arrays are copied into off-heap JNA Memory buffers owned by
      * this server. They're freed when the server is {@link #close() closed}

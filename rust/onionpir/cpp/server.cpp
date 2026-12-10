@@ -51,7 +51,20 @@ PirServer::PirServer(const PirParams &pir_params)
 PirServer::~PirServer() {
 }
 
-namespace { constexpr size_t TILE = 8; }
+namespace {
+constexpr size_t TILE = 8;
+
+// DBConsts::CenterPlaintext: replace each v in (t/2, t) by v - t (mod q).
+inline void center_plaintexts(uint64_t *coeffs, size_t count, uint64_t t,
+                              uint64_t q) {
+  if constexpr (DBConsts::CenterPlaintext) {
+    const uint64_t half_t = t / 2;
+    for (size_t i = 0; i < count; ++i) {
+      if (coeffs[i] > half_t) coeffs[i] = q - (t - coeffs[i]);
+    }
+  }
+}
+}  // namespace
 
 // Internal worker. NTT each plaintext in `tile_pt` (bs of them, each N
 // coefficients) and transpose-scatter into db_aligned_ (or db_lo_/db_hi_ for
@@ -85,6 +98,7 @@ void PirServer::process_plaintext_tile(const uint64_t *tile_pt, size_t bs,
     // We need a writable copy of tile_pt since ntt_fwd is in place.
     std::vector<uint64_t> scratch(tile_pt, tile_pt + bs * coeff_count);
     const uint64_t Q  = rns_mods[0];
+    center_plaintexts(scratch.data(), scratch.size(), pir_params_.get_plain_mod(), Q);
     const uint64_t q1 = crt.q1;
     const uint64_t q2 = crt.q2;
     for (size_t p = 0; p < bs; ++p) {
@@ -111,6 +125,7 @@ void PirServer::process_plaintext_tile(const uint64_t *tile_pt, size_t bs,
       uint64_t *dst = limb_base + p * coeff_count;
       const uint64_t *src = tile_pt + p * coeff_count;
       for (size_t i = 0; i < coeff_count; ++i) dst[i] = src[i] % qk;
+      center_plaintexts(dst, coeff_count, pir_params_.get_plain_mod(), qk);
       utils::ntt_fwd(dst, coeff_count, qk);
     }
   }
@@ -254,6 +269,39 @@ void PirServer::save_db_to_file(const std::string &path) const {
   BENCH_PRINT("Saved preprocessed DB to " << path << " (" << mb << " MB)");
 }
 
+size_t PirServer::db_blob_size() const {
+  const size_t elem_cnt = num_pt_ * pir_params_.get_coeff_val_cnt();
+  return HEADER_BYTES + (pir_params_.get_composite_rns().enabled
+                             ? 2 * elem_cnt * sizeof(uint32_t)
+                             : elem_cnt * sizeof(db_coeff_t));
+}
+
+void PirServer::save_db_to_buffer(uint8_t *dst, size_t len) const {
+  const bool composite = pir_params_.get_composite_rns().enabled;
+  const size_t coeff_val_cnt = pir_params_.get_coeff_val_cnt();
+  const size_t elem_cnt = num_pt_ * coeff_val_cnt;
+  if (dst == nullptr || len != db_blob_size())
+    throw std::invalid_argument("save_db_to_buffer: buffer is not db_blob_size() bytes");
+  if (composite ? (!db_lo_ptr_ || !db_hi_ptr_) : !db_ptr_)
+    throw std::runtime_error("save_db_to_buffer: DB not loaded");
+
+  const uint64_t header[HEADER_U64S] = {
+      PREPROC_MAGIC, PREPROC_VERSION,
+      compute_layout_id(composite, sizeof(db_coeff_t) == 4),
+      static_cast<uint64_t>(num_pt_),
+      static_cast<uint64_t>(coeff_val_cnt),
+      static_cast<uint64_t>(len - HEADER_BYTES),
+  };
+  std::memcpy(dst, header, HEADER_BYTES);
+  if (composite) {
+    const size_t plane = elem_cnt * sizeof(uint32_t);
+    std::memcpy(dst + HEADER_BYTES, db_lo_ptr_, plane);
+    std::memcpy(dst + HEADER_BYTES + plane, db_hi_ptr_, plane);
+  } else {
+    std::memcpy(dst + HEADER_BYTES, db_ptr_, elem_cnt * sizeof(db_coeff_t));
+  }
+}
+
 // Shared header validation. Returns true on match; never throws.
 static bool validate_header(const uint64_t header[HEADER_U64S],
                             size_t expected_num_pt,
@@ -313,10 +361,6 @@ void PirServer::set_shared_database(const db_coeff_t *store,
                                     size_t shared_num_entries,
                                     const uint32_t *index_table,
                                     size_t index_table_len) {
-  if (pir_params_.get_composite_rns().enabled) {
-    throw std::runtime_error(
-        "set_shared_database: composite-first-dim path is not supported");
-  }
   if (store == nullptr) {
     // Detach. Server now has no DB until gen_data / load_db / push_plaintexts.
     shared_store_ = nullptr;
@@ -325,18 +369,79 @@ void PirServer::set_shared_database(const db_coeff_t *store,
     index_table_len_ = 0;
     return;
   }
-  if (index_table_len != num_pt_) {
+  if (index_table == nullptr || index_table_len != num_pt_) {
     throw std::invalid_argument(
         "set_shared_database: index_table_len (" + std::to_string(index_table_len)
         + ") != num_pt (" + std::to_string(num_pt_) + ")");
+  }
+  for (size_t i = 0; i < index_table_len; ++i) {
+    if (index_table[i] >= shared_num_entries) {
+      throw std::invalid_argument(
+          "set_shared_database: index_table[" + std::to_string(i) + "] = " +
+          std::to_string(index_table[i]) + " >= shared_num_entries (" +
+          std::to_string(shared_num_entries) + ")");
+    }
   }
   shared_store_ = store;
   shared_num_entries_ = shared_num_entries;
   index_table_ = index_table;
   index_table_len_ = index_table_len;
-  // Free the owned per-instance buffer — the whole point is to save memory.
+  // Free the owned per-instance buffers — the whole point is to save memory.
   db_aligned_.reset();
   db_ptr_ = nullptr;  // not used in indirect mode
+  db_lo_.reset();
+  db_hi_.reset();
+  db_lo_ptr_ = nullptr;
+  db_hi_ptr_ = nullptr;
+}
+
+void PirServer::ntt_into_shared_store(const PirParams &pir_params,
+                                      const uint64_t *plaintexts, size_t count,
+                                      size_t offset, db_coeff_t *store,
+                                      size_t shared_num_entries) {
+  if (offset > shared_num_entries || count > shared_num_entries - offset) {
+    throw std::out_of_range(
+        "ntt_into_shared_store: offset + count > shared_num_entries");
+  }
+  constexpr size_t N = DBConsts::PolyDegree;
+  constexpr size_t BLOCK = 64;  // 2 MiB of coefficients at N = 4096
+  const auto &rns_mods = pir_params.get_rns_mods();
+  const uint64_t t = pir_params.get_plain_mod();
+  const auto &crt = pir_params.get_composite_rns();
+  std::vector<uint64_t> scratch(BLOCK * N);
+
+  for (size_t done = 0; done < count; done += BLOCK) {
+    const size_t bs = std::min(BLOCK, count - done);
+    const size_t first = offset + done;
+    if (crt.enabled) {
+      static_assert(!DBConsts::CompositeFirstDim || sizeof(db_coeff_t) == 8,
+                    "a composite shared store holds both limbs in one uint64");
+      const uint64_t Q = rns_mods[0];
+      std::copy(plaintexts + done * N, plaintexts + (done + bs) * N, scratch.begin());
+      center_plaintexts(scratch.data(), bs * N, t, Q);
+      for (size_t p = 0; p < bs; ++p) utils::ntt_fwd(scratch.data() + p * N, N, Q);
+      for (size_t level = 0; level < N; ++level) {
+        db_coeff_t *out = store + level * shared_num_entries + first;
+        for (size_t p = 0; p < bs; ++p) {
+          const uint64_t c = scratch[p * N + level];
+          out[p] = static_cast<db_coeff_t>((c % crt.q1) | ((c % crt.q2) << 32));
+        }
+      }
+      continue;
+    }
+    for (size_t k = 0; k < rns_mods.size(); ++k) {
+      const uint64_t qk = rns_mods[k];
+      for (size_t i = 0; i < bs * N; ++i) scratch[i] = plaintexts[done * N + i] % qk;
+      center_plaintexts(scratch.data(), bs * N, t, qk);
+      for (size_t p = 0; p < bs; ++p) utils::ntt_fwd(scratch.data() + p * N, N, qk);
+      for (size_t level = 0; level < N; ++level) {
+        db_coeff_t *out = store + (k * N + level) * shared_num_entries + first;
+        for (size_t p = 0; p < bs; ++p) {
+          out[p] = static_cast<db_coeff_t>(scratch[p * N + level]);
+        }
+      }
+    }
+  }
 }
 
 bool PirServer::load_db_from_borrowed(const uint8_t *data, size_t len) {
@@ -503,10 +608,19 @@ PirServer::evaluate_first_dim(std::vector<RlweCt> &fst_dim_query) {
     TIME_END(FST_DIM_PREP);
 
     TIME_START(CORE_TIME);
-    level_mat_mat_32(db_lo_ptr_, query_lo.data(), inter_res_lo_.data(),
-                     other_dim_sz, fst_dim_sz, coeff_val_cnt, crt.q1);
-    level_mat_mat_32(db_hi_ptr_, query_hi.data(), inter_res_hi_.data(),
-                     other_dim_sz, fst_dim_sz, coeff_val_cnt, crt.q2);
+    if (shared_store_) {
+      // Indirect mode: gather one level row at a time (see below).
+      std::vector<uint32_t> row_lo(num_pt_), row_hi(num_pt_);
+      for (size_t level = 0; level < coeff_val_cnt; ++level) {
+        shared_first_dim_level_composite(query_lo.data(), query_hi.data(), level,
+                                         row_lo.data(), row_hi.data());
+      }
+    } else {
+      level_mat_mat_32(db_lo_ptr_, query_lo.data(), inter_res_lo_.data(),
+                       other_dim_sz, fst_dim_sz, coeff_val_cnt, crt.q1);
+      level_mat_mat_32(db_hi_ptr_, query_hi.data(), inter_res_hi_.data(),
+                       other_dim_sz, fst_dim_sz, coeff_val_cnt, crt.q2);
+    }
     TIME_END(CORE_TIME);
 
     TIME_START(FST_INTER_TO_CTS_TIME);
@@ -588,6 +702,29 @@ void PirServer::shared_first_dim_level(const db_coeff_t *query_data,
   level_mat_mat(&db_mat, &query_mat, &inter_res_mat, &q);
 }
 
+// Composite variant of shared_first_dim_level. Each store element holds both
+// limbs of one coefficient, so one gather feeds the two 32-bit kernels.
+void PirServer::shared_first_dim_level_composite(const uint32_t *query_lo,
+                                                 const uint32_t *query_hi,
+                                                 size_t level, uint32_t *row_lo,
+                                                 uint32_t *row_hi) {
+  const size_t fst_dim_sz = pir_params_.get_fst_dim_sz();
+  const size_t other_dim_sz = pir_params_.get_other_dim_sz();
+  const auto &crt = pir_params_.get_composite_rns();
+  const db_coeff_t *src = shared_store_ + level * shared_num_entries_;
+  for (size_t pt = 0; pt < num_pt_; ++pt) {
+    const uint64_t v = src[index_table_[pt]];
+    row_lo[pt] = static_cast<uint32_t>(v);
+    row_hi[pt] = static_cast<uint32_t>(v >> 32);
+  }
+  const size_t q_off = level * fst_dim_sz * 2;
+  const size_t out_off = level * other_dim_sz * 2;
+  mat_mat_32(row_lo, query_lo + q_off, inter_res_lo_.data() + out_off,
+             other_dim_sz, fst_dim_sz, crt.q1);
+  mat_mat_32(row_hi, query_hi + q_off, inter_res_hi_.data() + out_off,
+             other_dim_sz, fst_dim_sz, crt.q2);
+}
+
 void PirServer::shared_first_dim_levels(PirServer *const *servers,
                                         const PreparedQuery *const *queries,
                                         size_t count, size_t l0, size_t l1) {
@@ -597,6 +734,17 @@ void PirServer::shared_first_dim_levels(PirServer *const *servers,
       throw std::invalid_argument("shared_first_dim_levels: server has no shared store");
     }
     max_pt = std::max(max_pt, servers[i]->num_pt_);
+  }
+  if constexpr (DBConsts::CompositeFirstDim) {
+    std::vector<uint32_t> row_lo(max_pt), row_hi(max_pt);
+    for (size_t level = l0; level < l1; ++level) {
+      for (size_t i = 0; i < count; ++i) {
+        servers[i]->shared_first_dim_level_composite(
+            queries[i]->query_lo.data(), queries[i]->query_hi.data(), level,
+            row_lo.data(), row_hi.data());
+      }
+    }
+    return;
   }
   std::vector<db_coeff_t> row(max_pt);
   for (size_t level = l0; level < l1; ++level) {
@@ -1072,14 +1220,34 @@ RlweCt PirServer::finish_other_dims(std::vector<RlweCt> &mid_db,
 void PirServer::prepare_query(size_t client_id, RlweCt &query, PreparedQuery &out) {
   out.client_id = client_id;
   std::vector<RlweCt> fst_dim_query = expand_query(client_id, query, out.gsw_vec);
-  out.query_data.assign(pir_params_.get_fst_dim_sz() * 2 * pir_params_.get_coeff_val_cnt(), 0);
+  const size_t query_elems =
+      pir_params_.get_fst_dim_sz() * 2 * pir_params_.get_coeff_val_cnt();
+  if (pir_params_.get_composite_rns().enabled) {
+    // Same steps as the composite branch of evaluate_first_dim.
+    constexpr size_t N = DBConsts::PolyDegree;
+    const uint64_t q = pir_params_.get_rns_mods()[0];
+    for (RlweCt &ct : fst_dim_query) {
+      utils::ntt_fwd(ct.c0.data(), N, q);
+      utils::ntt_fwd(ct.c1.data(), N, q);
+      ct.ntt_form = true;
+    }
+    out.query_lo.assign(query_elems, 0);
+    out.query_hi.assign(query_elems, 0);
+    prep_query_composite(fst_dim_query, out.query_lo.data(), out.query_hi.data());
+    return;
+  }
+  out.query_data.assign(query_elems, 0);
   prep_query(fst_dim_query, out.query_data);
 }
 
 RlweCt PirServer::finish_query(PreparedQuery &pq) {
   std::vector<RlweCt> mid_db;
   mid_db.reserve(pir_params_.get_other_dim_sz());
-  inter_to_cts(mid_db, inter_res_.data());
+  if (pir_params_.get_composite_rns().enabled) {
+    inter_to_cts_composite(mid_db, inter_res_lo_.data(), inter_res_hi_.data());
+  } else {
+    inter_to_cts(mid_db, inter_res_.data());
+  }
   return finish_other_dims(mid_db, pq.gsw_vec);
 }
 

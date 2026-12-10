@@ -161,48 +161,33 @@ const BvKeySwitchKey &BvGaloisKeys::get(uint32_t galois_k) const {
 // K-aware helpers shared between K=1 and K=2 paths.
 // ----------------------------------------------------------------------------
 
-// Sample shared signed Gaussian e (one int64 per coefficient), reduced into
-// [0, q_k) for each limb. out has size N * K.
-static void sample_gaussian_shared_rns(uint64_t *out, size_t N,
-                                       const std::vector<uint64_t> &qs,
-                                       double sigma, utils::SecureRng &rng) {
-  std::normal_distribution<double> dist(0.0, sigma);
-  std::vector<int64_t> e(N);
-  for (size_t i = 0; i < N; ++i) e[i] = std::llround(dist(rng));
-  for (size_t k = 0; k < qs.size(); ++k) {
-    const uint64_t qk = qs[k];
-    uint64_t *out_k = out + k * N;
-    for (size_t i = 0; i < N; ++i) {
-      const int64_t v = e[i];
-      if (v >= 0) {
-        out_k[i] = static_cast<uint64_t>(v) % qk;
-      } else {
-        const uint64_t abs_v = static_cast<uint64_t>(-v) % qk;
-        out_k[i] = (abs_v == 0) ? 0 : qk - abs_v;
-      }
-    }
-  }
-}
-
 // Build one RLWE row of a KSK. Encrypts msg under all K limbs:
 //   for each output limb j: b_j = msg_j - a_j · sk_j + e_j
 // where msg_j is supplied per-limb in NTT form (size N · K), and e is shared
 // across limbs (signed Gaussian, then reduced per-limb).
+//
+// The mask a is uniform in NTT form: expanded from `seed` (mask row `row`)
+// when a seed is given, otherwise sampled from `rng`.
 static void build_ksk_row_rns(const std::vector<uint64_t> &msg_ntt,
                               const RlweSk &sk,
                               const std::vector<uint64_t> &qs,
                               double sigma, utils::SecureRng &rng,
+                              const wire::Seed *seed, uint32_t row,
                               BvRlweCt &ct) {
   constexpr size_t N = DBConsts::PolyDegree;
   const size_t K = qs.size();
   ct.a.assign(N * K, 0);
   ct.b.assign(N * K, 0);
 
-  for (size_t k = 0; k < K; ++k) {
-    utils::sample_uniform_poly(ct.a.data() + k * N, N, qs[k], rng);
+  if (seed != nullptr) {
+    wire::expand_mask(*seed, wire::Stream::GaloisKeys, row, qs, N, ct.a.data());
+  } else {
+    for (size_t k = 0; k < K; ++k) {
+      utils::sample_uniform_poly(ct.a.data() + k * N, N, qs[k], rng);
+    }
   }
   std::vector<uint64_t> e(N * K);
-  sample_gaussian_shared_rns(e.data(), N, qs, sigma, rng);
+  utils::sample_gaussian_rns(e.data(), N, qs, sigma, rng);
 
   std::vector<uint64_t> as(N);
   for (size_t k = 0; k < K; ++k) {
@@ -210,7 +195,6 @@ static void build_ksk_row_rns(const std::vector<uint64_t> &msg_ntt,
     uint64_t *a_k = ct.a.data() + k * N;
     uint64_t *b_k = ct.b.data() + k * N;
     uint64_t *e_k = e.data() + k * N;
-    utils::ntt_fwd(a_k, N, qk);
     utils::ntt_fwd(e_k, N, qk);
     intel::hexl::EltwiseMultMod(as.data(), a_k, sk.data.data() + k * N,
                                 N, qk, 1);
@@ -221,7 +205,8 @@ static void build_ksk_row_rns(const std::vector<uint64_t> &msg_ntt,
 
 BvKeySwitchKey gen_bv_ks_key(const PirParams &pir_params,
                              const RlweSk &sk, uint32_t galois_k,
-                             utils::SecureRng &rng) {
+                             utils::SecureRng &rng,
+                             const wire::Seed *seed, uint32_t first_row) {
   const double sigma = pir_params.get_noise_std_dev();
   constexpr size_t N = DBConsts::PolyDegree;
   constexpr size_t K = DBConsts::RnsMods.size();
@@ -250,25 +235,26 @@ BvKeySwitchKey gen_bv_ks_key(const PirParams &pir_params,
       intel::hexl::EltwiseFMAMod(msg.data() + k * N, sigma_s.data() + k * N,
                                  Bi, nullptr, N, qk, 1);
     }
-    build_ksk_row_rns(msg, sk, qs, sigma, rng, ksk.cts[i]);
+    build_ksk_row_rns(msg, sk, qs, sigma, rng, seed,
+                      first_row + static_cast<uint32_t>(i), ksk.cts[i]);
   }
 
   return ksk;
 }
 
 BvGaloisKeys gen_bv_galois_keys(const PirParams &pir_params,
-                                const RlweSk &sk) {
+                                const RlweSk &sk, utils::SecureRng &rng,
+                                const wire::Seed &seed) {
   BvGaloisKeys result;
   const size_t expan_height = pir_params.get_expan_height();
   constexpr size_t N = DBConsts::PolyDegree;
 
-  utils::SecureRng rng = utils::make_rng();
-
   result.keys.reserve(expan_height);
-  // creates 2049, 1025, 513, ... keys.
+  // Galois elements N + 1, N/2 + 1, N/4 + 1, ...
   for (size_t i = 0; i < expan_height; ++i) {
     const uint32_t galois_k = static_cast<uint32_t>((N >> i) + 1);
-    result.keys.push_back(gen_bv_ks_key(pir_params, sk, galois_k, rng));
+    result.keys.push_back(gen_bv_ks_key(pir_params, sk, galois_k, rng, &seed,
+                                        static_cast<uint32_t>(i * L_KS)));
   }
   return result;
 }
@@ -412,7 +398,7 @@ static void bv_apply_galois_inplace_k2(RlweCt &ct, uint32_t galois_k,
 
   const uint128_t Q_total = static_cast<uint128_t>(q0) * q1;
   std::vector<int64_t> sdigits(L_KS * N);
-  int64_t buf[16];  // L_KS ≤ 16 in all current configs
+  int64_t buf[DBConsts::MaxGadgetLen];
   for (size_t j = 0; j < N; ++j) {
     signed_gadget_decompose_mp(c1_mp[j], Q_total, base_log2, buf, L_KS);
     for (size_t i = 0; i < L_KS; ++i) sdigits[i * N + j] = buf[i];

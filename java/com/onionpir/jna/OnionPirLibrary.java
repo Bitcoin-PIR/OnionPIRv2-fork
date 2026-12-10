@@ -60,8 +60,9 @@ public interface OnionPirLibrary extends Library {
                                        long num_record_indices);
     OnionBuf.ByValue onion_server_get_original_plaintext(Pointer h, long pt_idx);
 
-    void onion_server_set_galois_keys(Pointer h, long client_id, byte[] data, long len);
-    void onion_server_set_gsw_key   (Pointer h, long client_id, byte[] data, long len);
+    // Both return 1 on success, 0 if the blob is malformed (nothing is stored).
+    int onion_server_set_galois_keys(Pointer h, long client_id, byte[] data, long len);
+    int onion_server_set_gsw_key   (Pointer h, long client_id, byte[] data, long len);
 
     OnionBuf.ByValue onion_server_answer_query(Pointer h, long client_id,
                                                byte[] query, long query_len);
@@ -74,9 +75,9 @@ public interface OnionPirLibrary extends Library {
 
     Pointer onion_key_store_new();
     void    onion_key_store_free(Pointer h);
-    void    onion_key_store_set_galois_keys(Pointer h, long client_id,
+    int     onion_key_store_set_galois_keys(Pointer h, long client_id,
                                             byte[] data, long len);
-    void    onion_key_store_set_gsw_key(Pointer h, long client_id,
+    int     onion_key_store_set_gsw_key(Pointer h, long client_id,
                                         byte[] data, long len);
     int     onion_key_store_has_client(Pointer h, long client_id);
     void    onion_key_store_remove(Pointer h, long client_id);
@@ -101,4 +102,9 @@ public interface OnionPirLibrary extends Library {
                                          long shared_num_entries,
                                          Pointer index_table,
                                          long index_table_len);
+
+    // NTT `count` plaintexts into entries [offset, offset + count) of a shared
+    // store of shared_num_entries entries. Returns 1 on success.
+    int onion_ntt_into_shared_store(long[] store, long shared_num_entries,
+                                    long[] plaintexts, long count, long offset);
 }

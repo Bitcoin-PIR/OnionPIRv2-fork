@@ -115,6 +115,13 @@ void encrypt_zero_rns(const RlweSk &sk, size_t N,
                       double sigma, utils::SecureRng &rng,
                       RlweCt &ct, bool ntt_form = false);
 
+// As encrypt_zero_rns with the mask given instead of sampled: on entry ct.c1
+// holds the K-limb mask in coefficient form (N * K values, limb k below q_k).
+void encrypt_zero_rns_with_mask(const RlweSk &sk, size_t N,
+                                const std::vector<uint64_t> &qs,
+                                double sigma, utils::SecureRng &rng,
+                                RlweCt &ct, bool ntt_form = false);
+
 // BFV encryption: encrypt_zero + add round(Q*m[i]/t) to c0[i] (per-limb).
 void encrypt_bfv_rns(const std::vector<uint64_t> &m, const RlweSk &sk,
                      size_t N, const std::vector<uint64_t> &qs, uint64_t t,

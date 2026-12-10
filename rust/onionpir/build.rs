@@ -40,12 +40,28 @@ fn main() {
     // PRINT_INT_ARRAY) on _BENCHMARK or _DEBUG. Plain Release leaves them
     // undefined → compile errors. Build type "Benchmark" defines _BENCHMARK
     // and uses the same -O3 -march flags.
-    let dst = cmake::Config::new(&manifest_dir)
+    let mut config = cmake::Config::new(&manifest_dir);
+    config
         .define("ONIONPIR_BUILD_FFI", "ON")
         .define("CMAKE_BUILD_TYPE", "Benchmark")
         .profile("Benchmark")  // tell cmake-rs not to override CMAKE_BUILD_TYPE
-        .build_target("onionpir")
-        .build();
+        .build_target("onionpir");
+
+    // Parameter set. Unset: the default of cpp/includes/database_constants.h.
+    // ONIONPIR_ACTIVE_CONFIG=CONFIG_N2048_K1 (or any name defined there)
+    // builds another one; wire blobs and tables of two parameter sets are
+    // not interchangeable (compare onionpir::params_id()).
+    println!("cargo:rerun-if-env-changed=ONIONPIR_ACTIVE_CONFIG");
+    match env::var("ONIONPIR_ACTIVE_CONFIG") {
+        Ok(active) if !active.is_empty() => {
+            config.define("ACTIVE_CONFIG", &active);
+        }
+        // Drop a value an earlier run left in the CMake cache.
+        _ => {
+            config.configure_arg("-UACTIVE_CONFIG");
+        }
+    }
+    let dst = config.build();
 
     // cmake-rs runs the build in <dst>/build; the onionpir target pins its
     // ARCHIVE_OUTPUT_DIRECTORY to CMAKE_BINARY_DIR, which is exactly that dir.

@@ -423,6 +423,27 @@ void utils::sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma,
   }
 }
 
+void utils::sample_gaussian_rns(uint64_t *out, size_t N,
+                                const std::vector<uint64_t> &qs, double sigma,
+                                utils::SecureRng &rng) {
+  std::normal_distribution<double> dist(0.0, sigma);
+  std::vector<int64_t> e(N);
+  for (size_t i = 0; i < N; i++) e[i] = std::llround(dist(rng));
+  for (size_t k = 0; k < qs.size(); k++) {
+    const uint64_t qk = qs[k];
+    uint64_t *out_k = out + k * N;
+    for (size_t i = 0; i < N; i++) {
+      const int64_t v = e[i];
+      if (v >= 0) {
+        out_k[i] = static_cast<uint64_t>(v) % qk;
+      } else {
+        const uint64_t abs_v = static_cast<uint64_t>(-v) % qk;
+        out_k[i] = (abs_v == 0) ? 0 : qk - abs_v;
+      }
+    }
+  }
+}
+
 void utils::sample_uniform_poly(uint64_t *out, size_t N, uint64_t q,
                                  utils::SecureRng &rng) {
   // Rejection sampling to avoid modular bias.

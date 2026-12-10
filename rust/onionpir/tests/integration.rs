@@ -318,72 +318,179 @@ fn query_queue_roundtrip() {
     }
 }
 
-/// Build a DB on one server, dump it, then have a second server consume it
-/// as a shared backing store via an identity index_table. PIR queries must
-/// return the same plaintexts as the original server.
+/// Deterministic plaintexts for the small-database tests: `count * n`
+/// coefficients below 2^14, which is below every configuration's plaintext
+/// modulus.
+fn test_plaintexts(count: usize, n: usize) -> Vec<u64> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..count * n)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % (1 << 14)
+        })
+        .collect()
+}
+
+/// The `[u32 N][u64 coeff]...` form `decrypt_response` returns, for plaintext
+/// `idx` of `plain`.
+fn expected_plaintext(plain: &[u64], idx: usize, n: usize) -> Vec<u8> {
+    let mut out = (n as u32).to_le_bytes().to_vec();
+    for c in &plain[idx * n..(idx + 1) * n] {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// One database as a server's own table and as a shared store behind two
+/// different index tables. Answers must decrypt to the pushed data, and the
+/// batch path must return the bytes `answer_query` returns.
 #[test]
-fn shared_database_identity_index_table() {
-    let pt_idx: u64 = 12;
-    let info = params_info(0);
-    let num_pt = info.num_plaintexts as u32;
+fn shared_database_and_batch_path() {
+    let requested: u64 = 1000;
+    let info = params_info(requested);
+    let n = info.poly_degree as usize;
+    let num_pt = info.num_plaintexts as usize;
+    let plain = test_plaintexts(num_pt, n);
 
-    // Skip if composite — set_shared_database refuses it (per the C++ guard).
-    if info.rns_mod_count != 1 {
-        eprintln!("skipping: shared_database isn't supported for K != 1 yet");
-        return;
+    let mut direct = Server::new(requested);
+    assert!(direct.push_plaintexts(&plain, num_pt as u64, 0, &[]));
+
+    // Store A: entry i is plaintext i. Store B: reversed, with spare entries.
+    let levels = info.coeff_val_cnt as usize;
+    let entries_b = num_pt + 5;
+    let mut store_a = vec![0u64; levels * num_pt];
+    let mut store_b = vec![0u64; levels * entries_b];
+    assert!(onionpir::ntt_into_shared_store(&mut store_a, num_pt as u64, &plain, num_pt as u64, 0));
+    let table_a: Vec<u32> = (0..num_pt as u32).collect();
+    let table_b: Vec<u32> = (0..num_pt as u32).map(|i| entries_b as u32 - 1 - i).collect();
+    for (pt, &entry) in table_b.iter().enumerate() {
+        assert!(onionpir::ntt_into_shared_store(
+            &mut store_b, entries_b as u64, &plain[pt * n..(pt + 1) * n], 1, entry as u64));
+    }
+    // A range that does not fit, and slices of the wrong length, are refused.
+    assert!(!onionpir::ntt_into_shared_store(&mut store_a, num_pt as u64, &plain[..n], 1, num_pt as u64));
+    assert!(!onionpir::ntt_into_shared_store(&mut store_a, num_pt as u64 + 1, &plain[..n], 1, 0));
+    assert!(!onionpir::ntt_into_shared_store(&mut store_a, num_pt as u64, &plain[..n - 1], 1, 0));
+
+    let mut shared = vec![Server::new(requested), Server::new(requested)];
+    // SAFETY: the stores and tables outlive the servers (dropped at the end of the test).
+    unsafe {
+        assert!(shared[0].set_shared_database(&store_a, num_pt as u64, &table_a));
+        assert!(shared[1].set_shared_database(&store_b, entries_b as u64, &table_b));
+        // An index beyond the store is refused.
+        let mut bad = table_a.clone();
+        bad[7] = num_pt as u32;
+        assert!(!Server::new(requested).set_shared_database(&store_a, num_pt as u64, &bad));
     }
 
-    // Stage 1: a "builder" server fills the DB and dumps it to a file.
-    let tmp_path = std::env::temp_dir().join(
-        format!("onionpir-shared-test-{}.bin", std::process::id()));
-    let tmp = tmp_path.to_str().unwrap();
+    let client = Client::new(requested);
+    let id = client.id();
+    let (galois, gsw) = (client.galois_keys(), client.gsw_key());
+    for s in shared.iter_mut().chain(std::iter::once(&mut direct)) {
+        assert!(s.set_galois_keys(id, &galois));
+        assert!(s.set_gsw_key(id, &gsw));
+    }
+
+    for idx in [0usize, 1, num_pt / 2 + 3, num_pt - 1] {
+        let want = expected_plaintext(&plain, idx, n);
+        let query = client.generate_query(idx as u64);
+        let from_direct = direct.answer_query(id, &query);
+        assert_eq!(client.decrypt_response(&from_direct), want, "direct, index {idx}");
+
+        let single: Vec<Vec<u8>> = shared.iter_mut().map(|s| s.answer_query(id, &query)).collect();
+        let prepared: Vec<_> = shared
+            .iter_mut()
+            .map(|s| s.prepare_query(id, &query).expect("prepare_query"))
+            .collect();
+        assert!(onionpir::shared_first_dim(&mut shared, &prepared, 3));
+        for (i, (s, p)) in shared.iter_mut().zip(&prepared).enumerate() {
+            let batched = s.finish_query(p);
+            assert_eq!(batched, single[i], "batch path differs from answer_query, store {i}");
+            assert_eq!(batched, from_direct, "shared store {i} differs from the direct table");
+        }
+    }
+}
+
+/// `save_db_to_buffer` writes what `save_db` writes, and the buffer loads.
+#[test]
+fn save_db_to_buffer_matches_save_db() {
+    let requested: u64 = 300;
+    let info = params_info(requested);
+    let n = info.poly_degree as usize;
+    let num_pt = info.num_plaintexts as usize;
+    let plain = test_plaintexts(num_pt, n);
+
+    let mut server = Server::new(requested);
+    assert!(server.push_plaintexts(&plain, num_pt as u64, 0, &[]));
+
+    let mut blob = vec![0u8; server.db_blob_len() as usize];
+    assert!(server.save_db_to_buffer(&mut blob));
+    assert!(!server.save_db_to_buffer(&mut blob[1..]), "a buffer of another length is refused");
+
+    let tmp_path = std::env::temp_dir().join(format!("onionpir-blob-test-{}.bin", std::process::id()));
+    assert!(server.save_db(tmp_path.to_str().unwrap()));
+    let from_file = std::fs::read(&tmp_path).expect("read saved DB");
     let _ = std::fs::remove_file(&tmp_path);
-    let golden = {
-        let mut s = Server::new(0);
-        s.gen_data(&[pt_idx]);
-        let c = Client::new(0);
-        s.set_galois_keys(c.id(), &c.galois_keys());
-        s.set_gsw_key(c.id(), &c.gsw_key());
-        let q = c.generate_query(pt_idx);
-        let resp = s.answer_query(c.id(), &q);
-        let pt = c.decrypt_response(&resp);
-        assert!(s.save_db(tmp));
-        pt
-    };
+    assert_eq!(blob, from_file);
 
-    // Read the file. Skip the 48-byte header (see cpp/server.cpp PREPROC_*).
-    let raw = std::fs::read(&tmp_path).expect("read saved DB");
-    assert!(raw.len() > 48);
-    let payload = &raw[48..];
-    // Reinterpret payload bytes as &[u64]. Alignment is satisfied — Vec from
-    // read() is 8-aligned in practice on macOS/Linux, but to be safe we copy
-    // into an aligned Vec<u64>.
-    let mut store = vec![0u64; payload.len() / 8];
-    for i in 0..store.len() {
-        let lo = i * 8;
-        store[i] = u64::from_le_bytes(payload[lo..lo+8].try_into().unwrap());
-    }
+    let mut borrowed = Server::new(requested);
+    // SAFETY: `blob` outlives `borrowed`.
+    assert!(unsafe { borrowed.load_db_from_borrowed(&blob) });
+    let client = Client::new(requested);
+    assert!(borrowed.set_galois_keys(client.id(), &client.galois_keys()));
+    assert!(borrowed.set_gsw_key(client.id(), &client.gsw_key()));
+    let idx = num_pt - 2;
+    let response = borrowed.answer_query(client.id(), &client.generate_query(idx as u64));
+    assert_eq!(client.decrypt_response(&response), expected_plaintext(&plain, idx, n));
+}
 
-    // Identity index_table: shared store has exactly num_pt entries, mapped
-    // 1:1.
-    let index_table: Vec<u32> = (0..num_pt).collect();
+/// Wire blobs have the sizes `wire_sizes` reports, and malformed blobs are
+/// refused instead of being stored.
+#[test]
+fn wire_sizes_and_malformed_blobs() {
+    let requested: u64 = 300;
+    let sizes = onionpir::wire_sizes();
+    let id_string = onionpir::params_id();
+    assert!(id_string.starts_with("onionpir;wire=2;N="), "unexpected params_id: {id_string}");
+    assert_eq!(id_string, onionpir::params_id());
 
-    // Stage 2: a "serving" server uses the shared buffer.
-    {
-        let mut s = Server::new(0);
-        // SAFETY: `store` and `index_table` live until end of this block.
-        let ok = unsafe { s.set_shared_database(&store, num_pt as u64, &index_table) };
-        assert!(ok, "set_shared_database failed");
-        let c = Client::new(0);
-        s.set_galois_keys(c.id(), &c.galois_keys());
-        s.set_gsw_key(c.id(), &c.gsw_key());
-        let q = c.generate_query(pt_idx);
-        let resp = s.answer_query(c.id(), &q);
-        let pt = c.decrypt_response(&resp);
-        assert_eq!(pt, golden, "shared-DB PIR didn't reproduce the golden plaintext");
-    }
+    let client = Client::new(requested);
+    let (galois, gsw) = (client.galois_keys(), client.gsw_key());
+    let query = client.generate_query(3);
+    assert_eq!(galois.len() as u64, sizes.galois_keys_bytes);
+    assert_eq!(gsw.len() as u64, sizes.gsw_key_bytes);
+    assert_eq!(query.len() as u64, sizes.query_bytes);
 
-    let _ = std::fs::remove_file(&tmp_path);
+    let mut server = Server::new(requested);
+    server.gen_data(&[3]);
+    let store = KeyStore::new();
+    // SAFETY: `store` outlives `server`.
+    unsafe { server.set_key_store(Some(&store)); }
+
+    // Truncated, a blob of the other kind, and a coefficient that is not
+    // below its modulus (all ones in the first packed coefficient).
+    assert!(!store.set_galois_keys(client.id(), &galois[..galois.len() - 1]));
+    assert!(!store.set_galois_keys(client.id(), &gsw));
+    assert!(!store.set_gsw_key(client.id(), &galois));
+    let mut bad = gsw.clone();
+    bad[32..40].fill(0xff);
+    assert!(!store.set_gsw_key(client.id(), &bad));
+    assert!(!store.has_client(client.id()));
+    assert_eq!(store.size(), 0);
+
+    assert!(store.set_galois_keys(client.id(), &galois));
+    assert!(store.set_gsw_key(client.id(), &gsw));
+    assert!(store.has_client(client.id()));
+
+    let mut bad_query = query.clone();
+    bad_query[32..40].fill(0xff);
+    assert!(server.answer_query(client.id(), &bad_query).is_empty());
+    assert!(server.answer_query(client.id(), &query[..query.len() - 1]).is_empty());
+    assert!(server.prepare_query(client.id(), &bad_query).is_none());
+
+    let response = server.answer_query(client.id(), &query);
+    assert_eq!(response.len() as u64, sizes.response_bytes);
+    assert_eq!(client.decrypt_response(&response), server.get_original_plaintext(3));
 }
 
 /// Per-instance `num_pt` must actually vary with the constructor argument.
@@ -543,77 +650,4 @@ fn parallel_answer_query_via_shared_keystore() {
     }
     // Keystore still has exactly one client after all the parallel touches.
     assert_eq!(store.size(), 1);
-}
-
-/// The shared-store batch path (prepare_query, one shared_first_dim pass,
-/// finish_query) must return the same bytes as answer_query on each server,
-/// and those must decrypt to the store entry the server's index table maps.
-#[test]
-fn shared_first_dim_batch_matches_answer_query() {
-    let info = params_info(0);
-    if info.rns_mod_count != 1 {
-        eprintln!("skipping: shared_database isn't supported for K != 1 yet");
-        return;
-    }
-    let entries = 4096u64;
-    let num_pt = params_info(entries).num_plaintexts as u32;
-    let (a, b) = (3u32, 17u32);
-    let mut builder = Server::new(entries);
-    builder.gen_data(&[a as u64, b as u64, (num_pt - 1 - a) as u64]);
-    let tmp_path = std::env::temp_dir().join(
-        format!("onionpir-batch-test-{}.bin", std::process::id()));
-    assert!(builder.save_db(tmp_path.to_str().unwrap()));
-    let raw = std::fs::read(&tmp_path).expect("read saved DB");
-    // An owned copy of the DB answers through the unchanged level_mat_mat path.
-    let mut owned = Server::new(entries);
-    assert!(owned.load_db(tmp_path.to_str().unwrap()));
-    let _ = std::fs::remove_file(&tmp_path);
-    let store: Vec<u64> = raw[48..]
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-
-    let identity: Vec<u32> = (0..num_pt).collect();
-    let reversed: Vec<u32> = (0..num_pt).rev().collect();
-    let tables = [&identity, &reversed, &identity];
-    let targets = [b, a, a];
-    let client = Client::new(entries);
-    let mut servers: Vec<Server> = tables
-        .iter()
-        .map(|t| {
-            let mut s = Server::new(entries);
-            // SAFETY: `store` and the tables outlive the servers.
-            assert!(unsafe { s.set_shared_database(&store, num_pt as u64, t) });
-            s.set_galois_keys(client.id(), &client.galois_keys());
-            s.set_gsw_key(client.id(), &client.gsw_key());
-            s
-        })
-        .collect();
-    let queries: Vec<Vec<u8>> = targets.iter().map(|&t| client.generate_query(t as u64)).collect();
-
-    let single: Vec<Vec<u8>> = servers
-        .iter_mut()
-        .zip(&queries)
-        .map(|(s, q)| s.answer_query(client.id(), q))
-        .collect();
-    let prepared: Vec<_> = servers
-        .iter_mut()
-        .zip(&queries)
-        .map(|(s, q)| s.prepare_query(client.id(), q).expect("prepare_query"))
-        .collect();
-    assert!(onionpir::shared_first_dim(&mut servers, &prepared, 3));
-    let batched: Vec<Vec<u8>> = servers
-        .iter_mut()
-        .zip(&prepared)
-        .map(|(s, p)| s.finish_query(p))
-        .collect();
-
-    assert_eq!(single, batched);
-    owned.set_galois_keys(client.id(), &client.galois_keys());
-    owned.set_gsw_key(client.id(), &client.gsw_key());
-    assert_eq!(owned.answer_query(client.id(), &queries[0]), single[0]);
-    for (i, resp) in batched.iter().enumerate() {
-        let entry = tables[i][targets[i] as usize] as u64;
-        assert_eq!(client.decrypt_response(resp), builder.get_original_plaintext(entry));
-    }
 }

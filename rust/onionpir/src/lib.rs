@@ -40,6 +40,16 @@ struct COnionBuf {
     len: usize,
 }
 
+/// Exact sizes in bytes of the wire blobs. All are fixed by the parameter set.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WireSizes {
+    pub query_bytes: u64,
+    pub galois_keys_bytes: u64,
+    pub gsw_key_bytes: u64,
+    pub response_bytes: u64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParamsInfo {
@@ -66,6 +76,8 @@ extern "C" {
     fn onion_free_buf(buf: COnionBuf);
 
     fn onion_params_info(num_entries: u64) -> ParamsInfo;
+    fn onion_params_id() -> COnionBuf;
+    fn onion_wire_sizes() -> WireSizes;
 
     fn onion_client_new(num_entries: u64) -> ClientHandle;
     fn onion_client_free(h: ClientHandle);
@@ -86,8 +98,8 @@ extern "C" {
                                     record_indices: *const u64,
                                     num_record_indices: usize) -> i32;
     fn onion_server_get_original_plaintext(h: ServerHandle, pt_idx: u64) -> COnionBuf;
-    fn onion_server_set_galois_keys(h: ServerHandle, client_id: u64, data: *const u8, len: usize);
-    fn onion_server_set_gsw_key(h: ServerHandle, client_id: u64, data: *const u8, len: usize);
+    fn onion_server_set_galois_keys(h: ServerHandle, client_id: u64, data: *const u8, len: usize) -> i32;
+    fn onion_server_set_gsw_key(h: ServerHandle, client_id: u64, data: *const u8, len: usize) -> i32;
     fn onion_server_answer_query(
         h: ServerHandle,
         client_id: u64,
@@ -107,13 +119,15 @@ extern "C" {
     fn onion_server_save_db(h: ServerHandle, path: *const c_char) -> i32;
     fn onion_server_load_db(h: ServerHandle, path: *const c_char) -> i32;
     fn onion_server_load_db_from_borrowed(h: ServerHandle, data: *const u8, len: usize) -> i32;
+    fn onion_server_db_blob_len(h: ServerHandle) -> u64;
+    fn onion_server_save_db_to_buffer(h: ServerHandle, dst: *mut u8, len: usize) -> i32;
 
     fn onion_key_store_new() -> KeyStoreHandle;
     fn onion_key_store_free(h: KeyStoreHandle);
     fn onion_key_store_set_galois_keys(h: KeyStoreHandle, client_id: u64,
-                                        data: *const u8, len: usize);
+                                        data: *const u8, len: usize) -> i32;
     fn onion_key_store_set_gsw_key(h: KeyStoreHandle, client_id: u64,
-                                    data: *const u8, len: usize);
+                                    data: *const u8, len: usize) -> i32;
     fn onion_key_store_has_client(h: KeyStoreHandle, client_id: u64) -> i32;
     fn onion_key_store_remove(h: KeyStoreHandle, client_id: u64);
     fn onion_key_store_size(h: KeyStoreHandle) -> u64;
@@ -132,6 +146,9 @@ extern "C" {
                                         shared_num_entries: u64,
                                         index_table: *const u32,
                                         index_table_len: u64) -> i32;
+    fn onion_ntt_into_shared_store(store: *mut u64, shared_num_entries: u64,
+                                   plaintexts: *const u64, count: u64,
+                                   offset: u64) -> i32;
 }
 
 // ============================================================================
@@ -165,6 +182,56 @@ fn buf_to_vec(buf: COnionBuf) -> Vec<u8> {
 /// storage and matmul cost decisions without constructing the server.
 pub fn params_info(num_entries: u64) -> ParamsInfo {
     unsafe { onion_params_info(num_entries) }
+}
+
+/// Every parameter a wire blob or a preprocessed table depends on, as one
+/// ASCII line. Two builds interoperate, and can share preprocessed tables,
+/// exactly when their strings are equal.
+pub fn params_id() -> String {
+    String::from_utf8(buf_to_vec(unsafe { onion_params_id() }))
+        .expect("onion_params_id is ASCII")
+}
+
+/// Exact sizes of a query, the two key blobs and a response.
+pub fn wire_sizes() -> WireSizes {
+    unsafe { onion_wire_sizes() }
+}
+
+/// Transform `count` plaintexts to NTT form and write them as entries
+/// `[offset, offset + count)` of a shared store of `shared_num_entries`
+/// entries, in the layout [`Server::set_shared_database`] reads:
+/// `store[level * shared_num_entries + entry]`, `coeff_val_cnt` levels.
+///
+/// `plaintexts` holds `count * N` coefficients in `[0, t)`, plaintext `p` at
+/// `p * N`. The result depends only on the compiled-in parameters, so no
+/// server is needed and `store` can be a memory-mapped file. Returns `false`
+/// if a slice has the wrong length or the range does not fit.
+pub fn ntt_into_shared_store(store: &mut [u64], shared_num_entries: u64,
+                             plaintexts: &[u64], count: u64, offset: u64) -> bool {
+    let info = params_info(1);
+    let fits = (store.len() as u64) == info.coeff_val_cnt.saturating_mul(shared_num_entries)
+        && (plaintexts.len() as u64) == count.saturating_mul(info.poly_degree);
+    if !fits {
+        return false;
+    }
+    unsafe {
+        onion_ntt_into_shared_store(store.as_mut_ptr(), shared_num_entries,
+                                    plaintexts.as_ptr(), count, offset) != 0
+    }
+}
+
+/// As [`ntt_into_shared_store`] for a store that is not one Rust slice, for
+/// example a region several threads fill at disjoint entry ranges.
+///
+/// # Safety
+/// `store` must be valid for writes of `coeff_val_cnt * shared_num_entries`
+/// `u64`, and no other thread may write entries `[offset, offset + count)`.
+pub unsafe fn ntt_into_shared_store_raw(store: *mut u64, shared_num_entries: u64,
+                                        plaintexts: &[u64], count: u64, offset: u64) -> bool {
+    if (plaintexts.len() as u64) != count.saturating_mul(params_info(1).poly_degree) {
+        return false;
+    }
+    onion_ntt_into_shared_store(store, shared_num_entries, plaintexts.as_ptr(), count, offset) != 0
 }
 
 // ============================================================================
@@ -315,14 +382,16 @@ impl Server {
         buf_to_vec(unsafe { onion_server_get_original_plaintext(self.h, pt_idx) })
     }
 
-    /// Register a client's serialized BV galois keys.
-    pub fn set_galois_keys(&mut self, client_id: u64, data: &[u8]) {
-        unsafe { onion_server_set_galois_keys(self.h, client_id, data.as_ptr(), data.len()) };
+    /// Register a client's serialized BV galois keys. Returns `false`, and
+    /// stores nothing, if the blob is malformed.
+    pub fn set_galois_keys(&mut self, client_id: u64, data: &[u8]) -> bool {
+        unsafe { onion_server_set_galois_keys(self.h, client_id, data.as_ptr(), data.len()) != 0 }
     }
 
-    /// Register a client's serialized GSW(s) key.
-    pub fn set_gsw_key(&mut self, client_id: u64, data: &[u8]) {
-        unsafe { onion_server_set_gsw_key(self.h, client_id, data.as_ptr(), data.len()) };
+    /// Register a client's serialized GSW(s) key. Returns `false`, and stores
+    /// nothing, if the blob is malformed.
+    pub fn set_gsw_key(&mut self, client_id: u64, data: &[u8]) -> bool {
+        unsafe { onion_server_set_gsw_key(self.h, client_id, data.as_ptr(), data.len()) != 0 }
     }
 
     /// Run the full PIR query and return the bit-packed response.
@@ -346,6 +415,18 @@ impl Server {
         unsafe { onion_server_load_db(self.h, c.as_ptr()) != 0 }
     }
 
+    /// Length in bytes of what [`Server::save_db`] writes.
+    pub fn db_blob_len(&self) -> u64 {
+        unsafe { onion_server_db_blob_len(self.h) }
+    }
+
+    /// The bytes [`Server::save_db`] writes, into `dst`, which must be exactly
+    /// [`Server::db_blob_len`] bytes (for example a slice of a memory-mapped
+    /// output file). Returns `false` on a wrong length or an empty DB.
+    pub fn save_db_to_buffer(&self, dst: &mut [u8]) -> bool {
+        unsafe { onion_server_save_db_to_buffer(self.h, dst.as_mut_ptr(), dst.len()) != 0 }
+    }
+
     /// Zero-copy alias an already-formatted DB buffer. The buffer must outlive
     /// the server. Returns `false` on header mismatch / size mismatch.
     ///
@@ -360,15 +441,16 @@ impl Server {
     /// table. The matmul gathers via `index_table` on each query. Frees
     /// the server's own DB buffer.
     ///
-    /// `store` layout: `[level * shared_num_entries + entry_id]`. The data
-    /// is what `save_db` writes after the header (i.e. raw `db_aligned_`
-    /// bytes interpreted as `u64`).
+    /// `store` layout: `[level * shared_num_entries + entry_id]`, as written
+    /// by [`ntt_into_shared_store`]. With a composite first dimension (the
+    /// `*_COMP` configurations) each `u64` holds both limbs of the
+    /// coefficient, which is not what `save_db` writes.
     ///
     /// `index_table.len()` must equal `params_info().num_plaintexts`. Each
     /// entry must be `< shared_num_entries`.
     ///
-    /// Returns `false` on validation failure (composite config, length
-    /// mismatch, etc.). Pass empty slices to detach the shared store.
+    /// Returns `false` on validation failure (length mismatch, an index out
+    /// of range). Pass empty slices to detach the shared store.
     ///
     /// # Safety
     /// Both `store` and `index_table` must outlive the server. The server
@@ -499,15 +581,17 @@ impl KeyStore {
     fn raw(&self) -> KeyStoreHandle { self.h }
 
     /// Register a client's serialized BV galois keys. Evicts the LRU client
-    /// if the store is full.
-    pub fn set_galois_keys(&self, client_id: u64, data: &[u8]) {
-        unsafe { onion_key_store_set_galois_keys(self.h, client_id, data.as_ptr(), data.len()) };
+    /// if the store is full. Returns `false`, and stores nothing, if the
+    /// blob is malformed.
+    pub fn set_galois_keys(&self, client_id: u64, data: &[u8]) -> bool {
+        unsafe { onion_key_store_set_galois_keys(self.h, client_id, data.as_ptr(), data.len()) != 0 }
     }
 
     /// Register a client's serialized GSW(s) key. Evicts the LRU client
-    /// if the store is full.
-    pub fn set_gsw_key(&self, client_id: u64, data: &[u8]) {
-        unsafe { onion_key_store_set_gsw_key(self.h, client_id, data.as_ptr(), data.len()) };
+    /// if the store is full. Returns `false`, and stores nothing, if the
+    /// blob is malformed.
+    pub fn set_gsw_key(&self, client_id: u64, data: &[u8]) -> bool {
+        unsafe { onion_key_store_set_gsw_key(self.h, client_id, data.as_ptr(), data.len()) != 0 }
     }
 
     /// True if both key types are loaded for this client.

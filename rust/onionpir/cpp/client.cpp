@@ -26,7 +26,22 @@ PirClient::PirClient(const PirParams &pir_params, size_t client_id, RlweSk sk)
       rng_(utils::make_rng()),
       rlwe_sk_(std::move(sk)) {}
 
-GSWCt PirClient::generate_gsw_from_key() {
+wire::Seed PirClient::fresh_seed(wire::Seed *seed_out) {
+  wire::Seed seed;
+  for (size_t i = 0; i < seed.size(); i += 8) {
+    const uint64_t word = rng_();
+    for (size_t j = 0; j < 8; ++j) seed[i + j] = static_cast<uint8_t>(word >> (8 * j));
+  }
+  if (seed_out != nullptr) *seed_out = seed;
+  return seed;
+}
+
+bvks::BvGaloisKeys PirClient::create_bv_galois_keys(wire::Seed *seed_out) {
+  const wire::Seed seed = fresh_seed(seed_out);
+  return bvks::gen_bv_galois_keys(pir_params_, rlwe_sk_, rng_, seed);
+}
+
+GSWCt PirClient::generate_gsw_from_key(wire::Seed *seed_out) {
   constexpr size_t N = DBConsts::PolyDegree;
 
   // Recover ternary sk in coefficient form under q_0, then re-canonicalise
@@ -38,7 +53,8 @@ GSWCt PirClient::generate_gsw_from_key() {
   utils::ntt_inv(sk_coef.data(), N, q0);
 
   GSWEval key_gsw(pir_params_, pir_params_.get_l_key(), pir_params_.get_base_log2_key());
-  return key_gsw.plain_to_gsw(sk_coef, rlwe_sk_, rng_);
+  const wire::Seed seed = fresh_seed(seed_out);
+  return key_gsw.plain_to_gsw(sk_coef, rlwe_sk_, rng_, &seed);
 }
 
 
@@ -93,7 +109,7 @@ std::vector<size_t> PirClient::get_query_indices(size_t pt_idx) {
 
 
 
-RlweCt PirClient::fast_generate_query(const size_t pt_idx) {
+RlweCt PirClient::fast_generate_query(const size_t pt_idx, wire::Seed *seed_out) {
   constexpr size_t N = DBConsts::PolyDegree;
   constexpr size_t K = DBConsts::RnsMods.size();
   const auto &qs_arr = pir_params_.get_rns_mods();
@@ -111,10 +127,14 @@ RlweCt PirClient::fast_generate_query(const size_t pt_idx) {
   const size_t reversed_index = utils::bit_reverse(query_indices[0], expan_height);
   DEBUG_PRINT("reversed_index: " << reversed_index << ", query_indices[0]: " << query_indices[0]);
 
-  // BFV encrypt under sk: c0 = -(a*s+e) + round(Q*m/t), c1 = a (coeff form).
+  // BFV encrypt under sk: c0 = -(a*s+e) + round(Q*m/t), c1 = a (coeff form),
+  // with the mask a expanded from a fresh seed.
   // Per-limb gadget injection: scaled mod q_k for each k.
   RlweCt query;
-  encrypt_zero_rns(rlwe_sk_, N, qs, sigma, rng_, query, /*ntt_form=*/false);
+  const wire::Seed seed = fresh_seed(seed_out);
+  query.c1.assign(N * K, 0);
+  wire::expand_mask(seed, wire::Stream::Query, 0, qs, N, query.c1.data());
+  encrypt_zero_rns_with_mask(rlwe_sk_, N, qs, sigma, rng_, query, /*ntt_form=*/false);
 
   // Adding 1^{-1} as a message to the query so that after expansion, the query will have 1's in the correct positions.
   if constexpr (K == 1) {

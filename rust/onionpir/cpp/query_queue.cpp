@@ -1,60 +1,12 @@
 #include "query_queue.h"
 #include "server.h"
 #include "rlwe.h"
+#include "wire.h"
 
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-
-// Forward declare the serializers from onion_ffi.cpp. We share them so the
-// queue speaks the exact same wire format as the synchronous answer_query
-// path, which means clients can use either interchangeably.
-namespace {
-
-// Local copy of the LE Reader/Writer + RlweCt (de)serializer used by
-// onion_ffi.cpp. Kept duplicated rather than exported because:
-//   - onion_ffi.cpp's anonymous namespace keeps them TU-local on purpose
-//   - this file is the only other consumer
-//   - the format is just a few u32/u64 reads, easy to keep in sync
-struct Reader {
-    const std::uint8_t *p;
-    const std::uint8_t *end;
-    Reader(const std::uint8_t *d, std::size_t n) : p(d), end(d + n) {}
-    bool has(std::size_t n) const {
-        return static_cast<std::size_t>(end - p) >= n;
-    }
-    std::uint32_t u32() {
-        if (!has(4)) throw std::runtime_error("queue: short read (u32)");
-        std::uint32_t v = static_cast<std::uint32_t>(p[0])
-                        | (static_cast<std::uint32_t>(p[1]) << 8)
-                        | (static_cast<std::uint32_t>(p[2]) << 16)
-                        | (static_cast<std::uint32_t>(p[3]) << 24);
-        p += 4;
-        return v;
-    }
-    void u64_array(std::uint64_t *dst, std::size_t n) {
-        const std::size_t bytes = n * sizeof(std::uint64_t);
-        if (!has(bytes)) throw std::runtime_error("queue: short read (u64 array)");
-        std::memcpy(dst, p, bytes);
-        p += bytes;
-    }
-};
-
-RlweCt deserialize_query(const std::uint8_t *data, std::size_t len) {
-    Reader r(data, len);
-    const std::uint32_t ntt = r.u32();
-    const std::uint32_t poly = r.u32();
-    RlweCt ct;
-    ct.ntt_form = (ntt != 0);
-    ct.c0.assign(poly, 0);
-    ct.c1.assign(poly, 0);
-    r.u64_array(ct.c0.data(), poly);
-    r.u64_array(ct.c1.data(), poly);
-    return ct;
-}
-
-}  // namespace
 
 QueryQueue::QueryQueue(PirServer &server) : server_(server) {
     worker_ = std::thread(&QueryQueue::run, this);
@@ -129,8 +81,10 @@ void QueryQueue::run() {
         std::vector<std::uint8_t> response_bytes;
         std::string                error_msg;
         try {
-            RlweCt query = deserialize_query(job.query_bytes.data(),
-                                              job.query_bytes.size());
+            // The wire format of the synchronous answer_query path.
+            RlweCt query = wire::deserialize_query(server_.get_pir_params(),
+                                                   job.query_bytes.data(),
+                                                   job.query_bytes.size());
             RlweCt response = server_.make_query(job.client_id, query);
             std::stringstream ss;
             server_.save_resp_to_stream(response, ss);

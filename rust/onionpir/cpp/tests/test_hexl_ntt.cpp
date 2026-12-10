@@ -13,7 +13,10 @@ void PirTest::test_hexl_ntt() {
   const uint64_t q = pir_params.get_rns_mods()[0];
   BENCH_PRINT("N = " << N << ", q = " << q << " (" << std::ceil(std::log2(q)) << " bits)");
 
-  intel::hexl::NTT ntt(N, q);
+  // A composite modulus has no root HEXL can search for: use the registered one.
+  const auto &crt = pir_params.get_composite_rns();
+  intel::hexl::NTT ntt = crt.enabled ? intel::hexl::NTT(N, q, crt.w_crt)
+                                     : intel::hexl::NTT(N, q);
   BENCH_PRINT("HEXL NTT object created.");
 
   std::mt19937_64 rng(42);

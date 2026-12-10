@@ -3,6 +3,7 @@
 #include "pir.h"
 #include "rlwe.h"
 #include "database_constants.h"
+#include "mask_seed.h"
 #include <vector>
 #include <cstdint>
 #include <random>
@@ -61,14 +62,20 @@ public:
 // Generate a single BV key-switching key for automorphism σ_{galois_k}
 // under secret key `sk`. The secret key must be in NTT form.
 // Error σ is read from pir_params.get_noise_std_dev().
+// With `seed`, digit j takes its mask from wire::expand_mask(*seed,
+// Stream::GaloisKeys, first_row + j); without, the masks come from `rng`.
 BvKeySwitchKey gen_bv_ks_key(const PirParams &pir_params,
                              const RlweSk &sk, uint32_t galois_k,
-                             utils::SecureRng &rng);
+                             utils::SecureRng &rng,
+                             const wire::Seed *seed = nullptr,
+                             uint32_t first_row = 0);
 
 // Generate a full set of BV key-switching keys for all expansion-level
-// automorphisms. Error σ is read from pir_params.get_noise_std_dev().
+// automorphisms: key i is for the Galois element N / 2^i + 1 and uses mask
+// rows i * L_KS .. i * L_KS + L_KS - 1 of `seed`. The errors come from `rng`.
 BvGaloisKeys gen_bv_galois_keys(const PirParams &pir_params,
-                                const RlweSk &sk);
+                                const RlweSk &sk, utils::SecureRng &rng,
+                                const wire::Seed &seed);
 
 // ============================================================================
 // Gadget decomposition

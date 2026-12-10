@@ -1,5 +1,6 @@
 #include "tests.h"
 #include "bv_keyswitch.h"
+#include "wire.h"
 #include <sstream>
 
 void PirTest::test_pir() {
@@ -40,7 +41,7 @@ void PirTest::test_pir() {
 
     // Client create BV galois keys and gsw(sk)
     auto bv_galois_keys = client.create_bv_galois_keys();
-    galois_key_size = pir_params.get_bv_galois_key_size();
+    galois_key_size = wire::galois_keys_bytes(pir_params);
     //--------------------------------------------------------------------------------
     // Server receives the BV galois keys and gsw keys
     server.set_client_bv_galois_key(client_id, std::move(bv_galois_keys));
@@ -52,7 +53,7 @@ void PirTest::test_pir() {
     TIME_START(CLIENT_TOT_TIME);
     RlweCt query = client.fast_generate_query(query_pt_idx);
     TIME_END(CLIENT_TOT_TIME);
-    query_size = pir_params.get_BFV_size();
+    query_size = wire::query_bytes(pir_params);
 
     TIME_START(SERVER_TOT_TIME);
     RlweCt response = server.make_query(client_id, query);
@@ -100,8 +101,9 @@ void PirTest::test_pir() {
   BENCH_PRINT("Success rate: " << success_count << "/" << num_experiments);
   BENCH_PRINT("BV galois key size: " << static_cast<double>(galois_key_size) / 1024 << " KB");
   // BENCH_PRINT("gsw key size: " << gsw_key_size << " bytes");
-  BENCH_PRINT("gsw key size: " << pir_params.get_gsw_key_size() << " bytes = " << static_cast<double>(pir_params.get_gsw_key_size()) / 1024 << " KB");
-  BENCH_PRINT("total key size: " << static_cast<double>(galois_key_size + pir_params.get_gsw_key_size()) / 1024 << "KB");
+  const size_t gsw_key_size = wire::gsw_key_bytes(pir_params);
+  BENCH_PRINT("gsw key size: " << gsw_key_size << " bytes = " << static_cast<double>(gsw_key_size) / 1024 << " KB");
+  BENCH_PRINT("total key size: " << static_cast<double>(galois_key_size + gsw_key_size) / 1024 << "KB");
   BENCH_PRINT("query size: " << query_size << " bytes = " << static_cast<double>(query_size) / 1024 << " KB");
   BENCH_PRINT("response size: " << resp_size << " bytes = " << static_cast<double>(resp_size) / 1024 << " KB");
 

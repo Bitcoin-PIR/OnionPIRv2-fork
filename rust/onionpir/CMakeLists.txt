@@ -139,7 +139,7 @@ endif()
 file(GLOB ONIONPIR_CORE_SRC
     cpp/bv_keyswitch.cpp cpp/client.cpp cpp/gsw.cpp cpp/logging.cpp
     cpp/matrix.cpp cpp/pir.cpp cpp/query_queue.cpp cpp/rlwe.cpp cpp/server.cpp
-    cpp/shared_key_store.cpp cpp/utils.cpp
+    cpp/shared_key_store.cpp cpp/utils.cpp cpp/wire.cpp
 )
 if (NOT ONIONPIR_HEXL_ACTIVE)
     list(APPEND ONIONPIR_CORE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/cpp/hexl_shim.cpp")

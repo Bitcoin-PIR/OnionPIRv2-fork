@@ -242,6 +242,11 @@ size_t roundup_div(const size_t numerator, const size_t denominator);
 // Positive values stored as-is; negative values stored as q - |e| (two's complement mod q).
 void sample_gaussian(uint64_t *out, size_t N, uint64_t q, double sigma, SecureRng &rng);
 
+// One error polynomial for K limbs: e[i] = round(N(0, sigma)) sampled once,
+// then reduced into [0, q_k) for every limb k. out has N * K values.
+void sample_gaussian_rns(uint64_t *out, size_t N, const std::vector<uint64_t> &qs,
+                         double sigma, SecureRng &rng);
+
 // Uniform polynomial: a[i] uniformly in [0, q).
 void sample_uniform_poly(uint64_t *out, size_t N, uint64_t q, SecureRng &rng);
 

@@ -15,6 +15,8 @@ public:
   PirServer(const PirParams &pir_params);
   ~PirServer();
 
+  const PirParams &get_pir_params() const { return pir_params_; }
+
   /**
    * Generate random data for the server database and directly set the database.
    * It pushes the data to the database in chunks.
@@ -52,6 +54,10 @@ public:
   // Zero-copy alias: caller-owned buffer must outlive the server. Buffer must
   // start with the same header save_db_to_file produces.
   bool load_db_from_borrowed(const uint8_t *data, size_t len);
+  // The bytes save_db_to_file writes, into a caller-owned buffer of exactly
+  // db_blob_size() bytes (for example a slice of a memory-mapped output file).
+  size_t db_blob_size() const;
+  void save_db_to_buffer(uint8_t *dst, size_t len) const;
 
   // Given the client id and a packed client query, this function first unpacks the query, then returns the retrieved encrypted result.
   RlweCt make_query(const size_t client_id, RlweCt &query);
@@ -66,6 +72,9 @@ public:
   struct PreparedQuery {
     size_t client_id = 0;
     std::vector<db_coeff_t> query_data;  // [level][fst_dim][2], NTT form
+    // Composite first dimension: the same layout, one array per limb.
+    std::vector<uint32_t> query_lo;
+    std::vector<uint32_t> query_hi;
     std::vector<GSWCt> gsw_vec;
   };
   void prepare_query(size_t client_id, RlweCt &query, PreparedQuery &out);
@@ -96,19 +105,35 @@ public:
   // shared_num_entries). The first-dim matmul reads each coefficient via
   // store[level * shared_num_entries + index_table[pt_id]].
   //
+  // Store layout: store[level * shared_num_entries + entry], level in
+  // [0, coeff_val_cnt). With a composite first dimension each element is one
+  // uint64 holding both limbs of the coefficient, (c mod q1) in the low 32
+  // bits and (c mod q2) in the high 32 bits, so that the gather reads one
+  // stream. ntt_into_shared_store writes this layout.
+  //
   // Constraints:
-  //   * Standard path only (composite-first-dim is unsupported here today).
   //   * The buffer at `store` is read-only and must outlive the server.
   //   * `index_table_len` must equal num_pt.
-  //   * Each index_table[i] must be < shared_num_entries.
+  //   * Each index_table[i] must be < shared_num_entries (checked on attach).
   //
-  // On attach, the server's own db_aligned_ buffer is released — memory
+  // On attach, the server's own database buffers are released — memory
   // savings are the whole point. Detach by passing store=nullptr; the
   // server then has no DB and must be repopulated.
   void set_shared_database(const db_coeff_t *store,
                            size_t shared_num_entries,
                            const uint32_t *index_table,
                            size_t index_table_len);
+
+  // Transform `count` plaintexts (count * N coefficients in [0, t), plaintext
+  // p at p * N) to NTT form and write them as entries [offset, offset + count)
+  // of a shared store of `shared_num_entries` entries. Needs no server: the
+  // result depends only on the compiled-in parameters. Writes
+  // coeff_val_cnt * count elements, 64 consecutive entries per level at a
+  // time, so `store` can be a memory-mapped file.
+  static void ntt_into_shared_store(const PirParams &pir_params,
+                                    const uint64_t *plaintexts, size_t count,
+                                    size_t offset, db_coeff_t *store,
+                                    size_t shared_num_entries);
 
   /**
   Asking the server to return the original plaintext (before NTT transformation) at the given index.
@@ -214,6 +239,11 @@ private:
   RlweCt finish_other_dims(std::vector<RlweCt> &mid_db, std::vector<GSWCt> &gsw_vec);
   void shared_first_dim_level(const db_coeff_t *query_data, size_t level,
                               db_coeff_t *row);
+  // Composite variant: splits the gathered row into its two limbs and runs
+  // one 32-bit kernel per limb. row_lo and row_hi hold num_pt values each.
+  void shared_first_dim_level_composite(const uint32_t *query_lo,
+                                        const uint32_t *query_hi, size_t level,
+                                        uint32_t *row_lo, uint32_t *row_hi);
 
   void prep_query(std::vector<RlweCt> &fst_dim_query, std::vector<db_coeff_t>& query_data);
 

@@ -3,25 +3,16 @@
 // Wire format
 // -----------
 // All multi-byte integers are little-endian (matches every target arch we
-// build for: x86_64, AArch64, WASM). Serialization formats:
+// build for: x86_64, AArch64, WASM).
 //
-//   RlweCt (query):
-//     [u32 ntt_form_flag][u32 poly_size_words]
-//     [u64 c0[poly_size_words]][u64 c1[poly_size_words]]
-//     where poly_size_words == N * K.
-//
-//   BvGaloisKeys (galois keys blob):
-//     [u32 num_keys]
-//     for each key:
-//       [u32 galois_k][u32 num_cts][u32 poly_size_words]
-//       for each ct: [u64 a[…]][u64 b[…]]
-//
-//   GSWCt (gsw_key blob):
-//     [u32 num_rows][u32 row_size_words]
-//     for each row: [u64 row[row_size_words]]
+//   Query, Galois keys, RGSW key: seeded and bit-packed, see wire.h. Their
+//     sizes are fixed by the parameter set (onion_wire_sizes).
 //
 //   Plaintext (RlwePt blob returned to client):
 //     [u32 N][u64 coeff_i for i in 0..N]
+//
+//   Secret key (never sent to a server):
+//     [u32 word_count][u64 sk_words[...]]
 //
 //   Server response: upstream's existing bit-packed stream
 //     (PirServer::save_resp_to_stream / PirClient::load_resp_from_stream).
@@ -36,6 +27,7 @@
 #include "gsw.h"
 #include "rlwe.h"
 #include "database_constants.h"
+#include "wire.h"
 #ifndef __EMSCRIPTEN__
 #  include "query_queue.h"
 #endif
@@ -114,123 +106,16 @@ struct Reader {
 //   (De)serialization
 // ============================================================================
 
-void serialize_rlwe_ct(const RlweCt &ct, std::vector<uint8_t> &out) {
-    Writer w(out);
-    w.u32(ct.ntt_form ? 1u : 0u);
-    const uint32_t poly = static_cast<uint32_t>(ct.c0.size());
-    w.u32(poly);
-    w.u64_array(ct.c0.data(), poly);
-    w.u64_array(ct.c1.data(), poly);
-}
-
-// Defense-in-depth: reject implausibly large counts up front so a
-// malformed / corrupt blob fails with an immediate, descriptive throw
-// instead of stalling for tens of seconds inside vector::assign + malloc
-// before the Reader's short-read guard finally trips. The caps below are
-// >50x any value any shipped ACTIVE_CONFIG produces (poly = N*K <= 16384;
-// L_KS, expansion-level key counts are < 100), so no well-formed input is
-// ever rejected. All call sites already run under a catch(...) so a throw
-// here is just a fast, clean failure.
+// Reject an implausibly large count up front, so that a malformed blob fails
+// with an immediate throw instead of a huge allocation.
 void check_count(uint32_t value, uint32_t cap, const char *what) {
     if (value > cap) {
         throw std::runtime_error(std::string("ffi deserialize: implausible ")
                                  + what + " (" + std::to_string(value) + ")");
     }
 }
-// poly / row_size / sk word counts are all N*K — well under 2^20.
+// The secret key word count is N*K — well under 2^20.
 constexpr uint32_t kMaxPoly  = 1u << 20;
-// num_keys (expansion-level galois keys) and num_rows (2*l) are tiny.
-constexpr uint32_t kMaxCount = 1u << 10;
-
-RlweCt deserialize_rlwe_ct(const uint8_t *data, size_t len) {
-    Reader r(data, len);
-    const uint32_t ntt = r.u32();
-    const uint32_t poly = r.u32();
-    check_count(poly, kMaxPoly, "rlwe poly");
-    RlweCt ct;
-    ct.ntt_form = (ntt != 0);
-    ct.c0.assign(poly, 0);
-    ct.c1.assign(poly, 0);
-    r.u64_array(ct.c0.data(), poly);
-    r.u64_array(ct.c1.data(), poly);
-    return ct;
-}
-
-void serialize_bv_galois_keys(const bvks::BvGaloisKeys &keys,
-                              std::vector<uint8_t> &out) {
-    Writer w(out);
-    w.u32(static_cast<uint32_t>(keys.keys.size()));
-    for (const auto &k : keys.keys) {
-        w.u32(k.galois_k);
-        w.u32(static_cast<uint32_t>(k.cts.size()));
-        const uint32_t poly = k.cts.empty() ? 0u
-                              : static_cast<uint32_t>(k.cts.front().a.size());
-        w.u32(poly);
-        for (const auto &ct : k.cts) {
-            w.u64_array(ct.a.data(), poly);
-            w.u64_array(ct.b.data(), poly);
-        }
-    }
-}
-
-bvks::BvGaloisKeys deserialize_bv_galois_keys(const uint8_t *data, size_t len) {
-    Reader r(data, len);
-    const uint32_t num_keys = r.u32();
-    check_count(num_keys, kMaxCount, "num_keys");
-    bvks::BvGaloisKeys keys;
-    keys.keys.reserve(num_keys);
-    for (uint32_t i = 0; i < num_keys; i++) {
-        bvks::BvKeySwitchKey ksk;
-        ksk.galois_k = r.u32();
-        const uint32_t num_cts = r.u32();
-        const uint32_t poly = r.u32();
-        check_count(num_cts, kMaxCount, "num_cts");
-        check_count(poly, kMaxPoly, "galois key poly");
-        // Fail fast on a truncated body before allocating num_cts vectors.
-        if (!r.has(static_cast<size_t>(num_cts) * poly * 2 * sizeof(uint64_t))) {
-            throw std::runtime_error("ffi deserialize: truncated bv galois key body");
-        }
-        ksk.cts.resize(num_cts);
-        for (uint32_t j = 0; j < num_cts; j++) {
-            ksk.cts[j].a.assign(poly, 0);
-            ksk.cts[j].b.assign(poly, 0);
-            r.u64_array(ksk.cts[j].a.data(), poly);
-            r.u64_array(ksk.cts[j].b.data(), poly);
-        }
-        keys.keys.push_back(std::move(ksk));
-    }
-    return keys;
-}
-
-void serialize_gsw_ct(const GSWCt &gsw, std::vector<uint8_t> &out) {
-    Writer w(out);
-    w.u32(static_cast<uint32_t>(gsw.size()));
-    const uint32_t row_size = gsw.empty()
-                              ? 0u
-                              : static_cast<uint32_t>(gsw.front().size());
-    w.u32(row_size);
-    for (const auto &row : gsw) {
-        w.u64_array(row.data(), row_size);
-    }
-}
-
-GSWCt deserialize_gsw_ct(const uint8_t *data, size_t len) {
-    Reader r(data, len);
-    const uint32_t num_rows = r.u32();
-    const uint32_t row_size = r.u32();
-    check_count(num_rows, kMaxCount, "num_rows");
-    check_count(row_size, kMaxPoly, "gsw row_size");
-    // Fail fast on a truncated body before allocating num_rows vectors.
-    if (!r.has(static_cast<size_t>(num_rows) * row_size * sizeof(uint64_t))) {
-        throw std::runtime_error("ffi deserialize: truncated gsw body");
-    }
-    GSWCt gsw(num_rows);
-    for (uint32_t i = 0; i < num_rows; i++) {
-        gsw[i].assign(row_size, 0);
-        r.u64_array(gsw[i].data(), row_size);
-    }
-    return gsw;
-}
 
 void serialize_plaintext(const RlwePt &pt, std::vector<uint8_t> &out) {
     Writer w(out);
@@ -258,10 +143,11 @@ RlweSk deserialize_secret_key(const uint8_t *data, size_t len) {
 //   Opaque handle types
 // ============================================================================
 
-size_t resolve_num_entries(uint64_t num_entries) {
-    return num_entries == 0
-           ? static_cast<size_t>(DBConsts::DB_SIZE_MB) // placeholder; PirParams ignores
-           : static_cast<size_t>(num_entries);
+// Parameters for the calls that have no client or server handle. Wire formats
+// and NTT tables depend on the moduli only, not on the database shape.
+const PirParams &shapeless_params() {
+    static const PirParams params(1);
+    return params;
 }
 
 }  // namespace
@@ -275,7 +161,9 @@ struct OnionPirClient_t {
     PirClient inner;
     bool keys_built = false;
     bvks::BvGaloisKeys galois_cache;
+    wire::Seed galois_seed{};
     GSWCt gsw_cache;
+    wire::Seed gsw_seed{};
     // num_entries == 0 → compile-time default; any non-zero value
     // right-sizes this client's PirParams for that many plaintexts. The
     // client's params must match the server's it talks to (the query's
@@ -321,6 +209,28 @@ extern "C" OnionPirParamsInfo onion_params_info(uint64_t num_entries) {
     info.db_size_mb       = p.get_DBSize_MB();          // pre-NTT byte budget
     info.physical_size_mb = p.get_physical_storage_MB(); // actual on-disk size (post-NTT, level-major)
     return info;
+}
+
+extern "C" OnionBuf onion_params_id(void) {
+    try {
+        const std::string id = shapeless_params().id_string();
+        return vec_to_buf(std::vector<uint8_t>(id.begin(), id.end()));
+    } catch (...) {
+        return OnionBuf{nullptr, 0};
+    }
+}
+
+extern "C" OnionWireSizes onion_wire_sizes(void) {
+    OnionWireSizes sizes{};
+    try {
+        const PirParams &p = shapeless_params();
+        sizes.query_bytes       = static_cast<uint64_t>(wire::query_bytes(p));
+        sizes.galois_keys_bytes = static_cast<uint64_t>(wire::galois_keys_bytes(p));
+        sizes.gsw_key_bytes     = static_cast<uint64_t>(wire::gsw_key_bytes(p));
+        sizes.response_bytes    = static_cast<uint64_t>(p.get_response_bytes());
+    } catch (...) {
+    }
+    return sizes;
 }
 
 // ----------------------------------------------------------------------------
@@ -373,8 +283,8 @@ extern "C" OnionBuf onion_client_export_secret_key(OnionClientHandle h) {
 
 static void build_client_keys_once(OnionPirClient_t *c) {
     if (c->keys_built) return;
-    c->galois_cache = c->inner.create_bv_galois_keys();
-    c->gsw_cache    = c->inner.generate_gsw_from_key();
+    c->galois_cache = c->inner.create_bv_galois_keys(&c->galois_seed);
+    c->gsw_cache    = c->inner.generate_gsw_from_key(&c->gsw_seed);
     c->keys_built = true;
 }
 
@@ -384,7 +294,7 @@ extern "C" OnionBuf onion_client_galois_keys(OnionClientHandle h) {
     try {
         build_client_keys_once(c);
         std::vector<uint8_t> bytes;
-        serialize_bv_galois_keys(c->galois_cache, bytes);
+        wire::serialize_galois_keys(c->params, c->galois_seed, c->galois_cache, bytes);
         return vec_to_buf(bytes);
     } catch (...) {
         return OnionBuf{nullptr, 0};
@@ -397,7 +307,7 @@ extern "C" OnionBuf onion_client_gsw_key(OnionClientHandle h) {
     try {
         build_client_keys_once(c);
         std::vector<uint8_t> bytes;
-        serialize_gsw_ct(c->gsw_cache, bytes);
+        wire::serialize_gsw_key(c->params, c->gsw_seed, c->gsw_cache, bytes);
         return vec_to_buf(bytes);
     } catch (...) {
         return OnionBuf{nullptr, 0};
@@ -408,9 +318,10 @@ extern "C" OnionBuf onion_client_generate_query(OnionClientHandle h, uint64_t pt
     auto *c = static_cast<OnionPirClient_t *>(h);
     if (!c) return OnionBuf{nullptr, 0};
     try {
-        RlweCt q = c->inner.fast_generate_query(static_cast<size_t>(pt_idx));
+        wire::Seed seed;
+        RlweCt q = c->inner.fast_generate_query(static_cast<size_t>(pt_idx), &seed);
         std::vector<uint8_t> bytes;
-        serialize_rlwe_ct(q, bytes);
+        wire::serialize_query(c->params, seed, q, bytes);
         return vec_to_buf(bytes);
     } catch (...) {
         return OnionBuf{nullptr, 0};
@@ -512,25 +423,31 @@ extern "C" OnionBuf onion_server_get_original_plaintext(OnionServerHandle h,
     }
 }
 
-extern "C" void onion_server_set_galois_keys(OnionServerHandle h, uint64_t client_id,
-                                              const uint8_t *data, size_t len) {
+extern "C" int onion_server_set_galois_keys(OnionServerHandle h, uint64_t client_id,
+                                             const uint8_t *data, size_t len) {
     auto *s = static_cast<OnionPirServer_t *>(h);
-    if (!s) return;
+    if (!s || !data) return 0;
     try {
-        bvks::BvGaloisKeys keys = deserialize_bv_galois_keys(data, len);
+        bvks::BvGaloisKeys keys = wire::deserialize_galois_keys(s->params, data, len);
         s->inner.set_client_bv_galois_key(static_cast<size_t>(client_id),
                                           std::move(keys));
-    } catch (...) {}
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
-extern "C" void onion_server_set_gsw_key(OnionServerHandle h, uint64_t client_id,
-                                          const uint8_t *data, size_t len) {
+extern "C" int onion_server_set_gsw_key(OnionServerHandle h, uint64_t client_id,
+                                         const uint8_t *data, size_t len) {
     auto *s = static_cast<OnionPirServer_t *>(h);
-    if (!s) return;
+    if (!s || !data) return 0;
     try {
-        GSWCt gsw = deserialize_gsw_ct(data, len);
+        GSWCt gsw = wire::deserialize_gsw_key(s->params, data, len);
         s->inner.set_client_gsw_key(static_cast<size_t>(client_id), std::move(gsw));
-    } catch (...) {}
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int onion_server_save_db(OnionServerHandle h, const char *path) {
@@ -566,6 +483,23 @@ extern "C" int onion_server_load_db_from_borrowed(OnionServerHandle h,
     }
 }
 
+extern "C" uint64_t onion_server_db_blob_len(OnionServerHandle h) {
+    auto *s = static_cast<OnionPirServer_t *>(h);
+    return s ? static_cast<uint64_t>(s->inner.db_blob_size()) : 0;
+}
+
+extern "C" int onion_server_save_db_to_buffer(OnionServerHandle h, uint8_t *dst,
+                                               size_t len) {
+    auto *s = static_cast<OnionPirServer_t *>(h);
+    if (!s || !dst) return 0;
+    try {
+        s->inner.save_db_to_buffer(dst, len);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 // ─── SharedKeyStore ────────────────────────────────────────────────────────
 
 extern "C" OnionKeyStoreHandle onion_key_store_new(void) {
@@ -580,26 +514,33 @@ extern "C" void onion_key_store_free(OnionKeyStoreHandle h) {
     delete static_cast<SharedKeyStore *>(h);
 }
 
-extern "C" void onion_key_store_set_galois_keys(OnionKeyStoreHandle h,
-                                                uint64_t client_id,
-                                                const uint8_t *data, size_t len) {
+extern "C" int onion_key_store_set_galois_keys(OnionKeyStoreHandle h,
+                                               uint64_t client_id,
+                                               const uint8_t *data, size_t len) {
     auto *store = static_cast<SharedKeyStore *>(h);
-    if (!store) return;
+    if (!store || !data) return 0;
     try {
-        bvks::BvGaloisKeys keys = deserialize_bv_galois_keys(data, len);
+        bvks::BvGaloisKeys keys =
+            wire::deserialize_galois_keys(shapeless_params(), data, len);
         store->set_galois_keys(static_cast<size_t>(client_id), std::move(keys));
-    } catch (...) {}
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
-extern "C" void onion_key_store_set_gsw_key(OnionKeyStoreHandle h,
-                                            uint64_t client_id,
-                                            const uint8_t *data, size_t len) {
+extern "C" int onion_key_store_set_gsw_key(OnionKeyStoreHandle h,
+                                           uint64_t client_id,
+                                           const uint8_t *data, size_t len) {
     auto *store = static_cast<SharedKeyStore *>(h);
-    if (!store) return;
+    if (!store || !data) return 0;
     try {
-        GSWCt gsw = deserialize_gsw_ct(data, len);
+        GSWCt gsw = wire::deserialize_gsw_key(shapeless_params(), data, len);
         store->set_gsw_key(static_cast<size_t>(client_id), std::move(gsw));
-    } catch (...) {}
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int onion_key_store_has_client(OnionKeyStoreHandle h, uint64_t client_id) {
@@ -636,9 +577,9 @@ extern "C" OnionPreparedHandle onion_server_prepare_query(OnionServerHandle h,
                                                           const uint8_t *query,
                                                           size_t query_len) {
     auto *s = static_cast<OnionPirServer_t *>(h);
-    if (!s) return nullptr;
+    if (!s || !query) return nullptr;
     try {
-        RlweCt q = deserialize_rlwe_ct(query, query_len);
+        RlweCt q = wire::deserialize_query(s->params, query, query_len);
         auto pq = std::make_unique<PirServer::PreparedQuery>();
         s->inner.prepare_query(static_cast<size_t>(client_id), q, *pq);
         return pq.release();
@@ -711,6 +652,23 @@ extern "C" int onion_server_set_shared_database(OnionServerHandle h,
     }
 }
 
+extern "C" int onion_ntt_into_shared_store(uint64_t *store,
+                                           uint64_t shared_num_entries,
+                                           const uint64_t *plaintexts,
+                                           uint64_t count, uint64_t offset) {
+    if (!store || (!plaintexts && count > 0)) return 0;
+    if (sizeof(db_coeff_t) != sizeof(uint64_t)) return 0;
+    try {
+        PirServer::ntt_into_shared_store(
+            shapeless_params(), plaintexts, static_cast<size_t>(count),
+            static_cast<size_t>(offset), reinterpret_cast<db_coeff_t *>(store),
+            static_cast<size_t>(shared_num_entries));
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 // ─── End indirect DB mode ──────────────────────────────────────────────────
 
 // ─── QueryQueue (non-WASM only — uses std::thread) ─────────────────────────
@@ -768,9 +726,9 @@ extern "C" OnionBuf onion_queue_result(OnionQueueHandle h, uint64_t ticket) {
 extern "C" OnionBuf onion_server_answer_query(OnionServerHandle h, uint64_t client_id,
                                               const uint8_t *query, size_t query_len) {
     auto *s = static_cast<OnionPirServer_t *>(h);
-    if (!s) return OnionBuf{nullptr, 0};
+    if (!s || !query) return OnionBuf{nullptr, 0};
     try {
-        RlweCt q = deserialize_rlwe_ct(query, query_len);
+        RlweCt q = wire::deserialize_query(s->params, query, query_len);
         RlweCt response = s->inner.make_query(static_cast<size_t>(client_id), q);
         std::stringstream ss;
         s->inner.save_resp_to_stream(response, ss);

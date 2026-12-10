@@ -88,6 +88,12 @@ jobs:
         # the `cmake` build helper.
         run: cargo test --release -p onionpir
 
+      # Informational: what a key switch, an external product and one
+      # first-dimension plaintext cost on this runner, fitted from the time of
+      # one query against tables of several sizes.
+      - name: Stage costs
+        run: cargo run --release -p onionpir --example stage_costs -- 3
+
       - name: Check that the Rust build uses what this job is for
         run: |
           # cargo has laid build directories out in more than one way.

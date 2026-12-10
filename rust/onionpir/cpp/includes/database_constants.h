@@ -59,12 +59,23 @@ namespace DBConsts {
   constexpr double NoiseStdDev = 2.55;  // matches Spiral & InsPIRe.
 #endif
 
-  // First-dimension shape policy. See utils::calculate_db_shape.
-  //   true : fst_dim_sz = largest power of two ≤ slack (OnionPIRv1 hypercube).
-  //   false: fst_dim_sz = slack (every leftover expansion slot; non-power-of-2).
-  // Tight packing raises DB capacity at the same num_dims but ups first-dim
-  // matmul work; pow-2 keeps matmul cheap at the cost of more dims.
-  constexpr bool FST_DIM_POW2 = true;
+  // Cost-minimizing first-dimension shape policy (utils::calculate_db_shape).
+  // Weights are microsecond-equivalent operation costs fitted across diverse
+  // (fst_dim, other_dim) shapes on the reference x86_64 + Intel HEXL pipeline
+  // (examples/stage_costs.rs):
+  //   - key switch (query expansion):                1175 us
+  //   - selector conversion ext. prod. (no INTT):     750 us
+  //   - other-dim row (inter_to_cts 2xINTT+CRT + mux): 1410 us
+  //   - first-dimension 32-bit inner product:           4 us / plaintext
+  // Multi-dimension candidates step fst_dim_sz in multiples of 16 (64-byte
+  // cache-line and 16-product SIMD/block alignment); 1-D databases use the
+  // exact requested count when cheaper. Included in PirParams::id_string() so
+  // any policy change invalidates cached derived tables.
+  constexpr size_t SHAPE_FST_ALIGN = 16;
+  constexpr size_t SHAPE_COST_KS   = 1175;
+  constexpr size_t SHAPE_COST_CONV = 750;
+  constexpr size_t SHAPE_COST_ROW  = 1410;
+  constexpr size_t SHAPE_COST_PT   = 4;
 
   // Bits of room the signed gadget decomposition has above the modulus:
   // l digits of ceil(width / l) bits each cover l * ceil(width / l) bits.

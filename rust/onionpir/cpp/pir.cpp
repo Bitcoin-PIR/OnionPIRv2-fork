@@ -122,7 +122,9 @@ std::string PirParams::id_string() const {
   s << ";t=" << plain_mod_ << ";small_q=" << small_q_
     << ";sigma_x100=" << std::llround(DBConsts::NoiseStdDev * 100)
     << ";tree_height=" << DBConsts::TREE_HEIGHT
-    << ";fst_dim_pow2=" << (DBConsts::FST_DIM_POW2 ? 1 : 0)
+    << ";shape=min_cost_" << DBConsts::SHAPE_FST_ALIGN << "_"
+    << DBConsts::SHAPE_COST_KS << "_" << DBConsts::SHAPE_COST_CONV << "_"
+    << DBConsts::SHAPE_COST_ROW << "_" << DBConsts::SHAPE_COST_PT
     << ";l_ep=" << DBConsts::L_EP << ";l_key=" << DBConsts::L_KEY
     << ";l_ks=" << DBConsts::L_KS
     << ";center=" << (DBConsts::CenterPlaintext ? 1 : 0);

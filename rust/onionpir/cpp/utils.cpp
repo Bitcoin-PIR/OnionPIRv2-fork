@@ -357,61 +357,93 @@ size_t utils::roundup_div(const size_t numerator, const size_t denominator) {
 }
 
 
-// Pick (fst_dim_sz, num_dims) so the database holds ≥ target_num_pt plaintexts
-// and the expansion output fits the chosen shape.
+// Pick (fst_dim_sz, num_dims) to minimize per-query server work while holding
+// at least target_num_pt plaintexts within an expansion tree of height h.
 //
-// The query expansion tree of height h produces capacity = 2^h BFV ciphertexts.
-// Of those, the first num_dims - 1 "other" dimensions are each binary muxes
-// driven by a full l-row GSW gadget reconstruction, so they consume
-//   reserved = l * (num_dims - 1)
-// expansion slots. The remaining
-//   slack    = capacity - reserved
-// slots feed the first dimension. fst_dim_sz is set from slack per the
-// FST_DIM_POW2 policy. Database capacity (in plaintexts) is then
-//   fst_dim_sz · 2^(num_dims - 1)
-// since each "other" dim is binary and doubles the addressable plaintexts.
+// For a candidate first dimension fst_dim_sz in [1, 2^h]:
+//   other_dim_sz = ceil(target_num_pt / fst_dim_sz)
+//   num_dims     = 1 + (other_dim_sz > 1 ? ceil(log2(other_dim_sz)) : 0)
+//   leaves       u = fst_dim_sz + l * (num_dims - 1) <= 2^h
+//   key_switches = sum_{j = 1..h} ceil(u / 2^j)
+//   conv_ep      = l * (num_dims - 1)       (query_to_gsw: no INTT)
+//   other_rows   = other_dim_sz - 1         (inter_to_cts 2xINTT+CRT + mux)
+//   num_pt       = fst_dim_sz * other_dim_sz
 //
-// Single-dimension fast path: when target_num_pt <= capacity the database
-// fits in one dimension, and fst_dim_sz is set to the *exact* request rather
-// than padded up to capacity. With other_dim_sz = 1 the first dimension IS
-// the database — there is no second dimension whose matmul partner the
-// FST_DIM_POW2 policy exists to keep cheap — so padding only inflates storage
-// and the per-query expansion + matmul cost. Expansion (fast_expand_qry), the
-// first-dim matmul (level_mat_mat) and the num_dims==1 branch of
-// evaluate_other_dim all accept an arbitrary fst_dim_sz in [1, capacity];
-// nothing downstream requires a power of two.
+// Candidates evaluated:
+//   1. Exact single-dimension (fst_dim_sz = target_num_pt, num_dims = 1) when
+//      target_num_pt <= 2^h.
+//   2. Every multiple of DBConsts::SHAPE_FST_ALIGN (16) up to 2^h — aligning
+//      every row of the u32 first-dimension matrix to 64-byte cache lines and
+//      16-element SIMD/accumulator blocks without power-of-two padding waste.
+//   3. Near the expansion tree's capacity ceiling where remaining slack falls
+//      below SHAPE_FST_ALIGN, the exact per-dimension slacks 2^h - l*(nd - 1).
 //
-// Loop walks num_dims upward and returns the smallest one that meets target.
-// max_num_dims is just a loop bound; the inner `reserved >= capacity` break
-// is the real correctness guard against size_t underflow.
-//
-// Args:
-//   target_num_pt: minimum plaintexts the DB must hold (= DB_SIZE_MB / pt size).
-//   l            : GSW gadget length used for "other"-dim reconstruction (= l_ep).
-//   h            : expansion tree height (= TREE_HEIGHT).
-// Returns: {fst_dim_sz, num_dims}.
+// Ties break toward smaller num_pt, then smaller num_dims, then larger fst_dim.
 std::pair<size_t, size_t> utils::calculate_db_shape(size_t target_num_pt, size_t l, size_t h) {
+  if (target_num_pt == 0 || l == 0 || h == 0 || h >= sizeof(size_t) * 8) {
+    throw std::runtime_error("Failed to calculate database shape");
+  }
   const size_t capacity = size_t{1} << h;
 
-  // Single-dimension fast path — fst_dim_sz is the exact request (see the
-  // header comment above). target_num_pt == 0 is left to the loop below.
-  if (target_num_pt > 0 && target_num_pt <= capacity) {
-    return {target_num_pt, 1};
-  }
+  bool found = false;
+  uint128_t best_cost = 0;
+  size_t best_num_pt = 0;
+  size_t best_nd = 0;
+  size_t best_fst = 0;
 
-  const size_t max_num_dims = 1 + (capacity - 1) / l;
-  for (size_t num_dims = 1; num_dims <= max_num_dims + 1; num_dims++) {
-    const size_t reserved = l * (num_dims - 1);
-    if (reserved >= capacity) break;  // guard size_t underflow
-    const size_t slack = capacity - reserved;
-    const size_t fst_dim_sz = DBConsts::FST_DIM_POW2
-        ? (size_t{1} << (std::bit_width(slack) - 1))
-        : slack;
-    if (fst_dim_sz * (size_t{1} << (num_dims - 1)) >= target_num_pt) {
-      return {fst_dim_sz, num_dims};
+  auto try_fst = [&](size_t fst) {
+    if (fst == 0 || fst > capacity) return;
+    const size_t other = (target_num_pt - 1) / fst + 1;
+    const size_t nd = 1 + (other > 1 ? static_cast<size_t>(std::bit_width(other - 1)) : 0);
+    if (nd - 1 > (capacity - fst) / l) return;
+    if (other > (~size_t{0}) / fst) return;
+    const size_t num_pt = fst * other;
+    const size_t u = fst + l * (nd - 1);
+
+    size_t ks = 0;
+    for (size_t j = 1; j <= h; ++j) {
+      ks += (u + (size_t{1} << j) - 1) >> j;
+    }
+    const size_t conv_ep = l * (nd - 1);
+    const size_t other_rows = other - 1;
+    const uint128_t cost =
+        static_cast<uint128_t>(ks) * DBConsts::SHAPE_COST_KS +
+        static_cast<uint128_t>(conv_ep) * DBConsts::SHAPE_COST_CONV +
+        static_cast<uint128_t>(other_rows) * DBConsts::SHAPE_COST_ROW +
+        static_cast<uint128_t>(num_pt) * DBConsts::SHAPE_COST_PT;
+
+    const bool better = !found ||
+        cost < best_cost ||
+        (cost == best_cost && (num_pt < best_num_pt ||
+        (num_pt == best_num_pt && (nd < best_nd ||
+        (nd == best_nd && fst > best_fst)))));
+    if (better) {
+      found = true;
+      best_cost = cost;
+      best_num_pt = num_pt;
+      best_nd = nd;
+      best_fst = fst;
+    }
+  };
+
+  if (target_num_pt <= capacity) {
+    try_fst(target_num_pt);
+  }
+  for (size_t fst = DBConsts::SHAPE_FST_ALIGN; fst <= capacity; fst += DBConsts::SHAPE_FST_ALIGN) {
+    try_fst(fst);
+  }
+  if (!found) {
+    const size_t max_num_dims = 1 + (capacity - 1) / l;
+    for (size_t nd = 1; nd <= max_num_dims; ++nd) {
+      const size_t reserved = l * (nd - 1);
+      if (reserved >= capacity) break;
+      try_fst(capacity - reserved);
     }
   }
-  throw std::runtime_error("Failed to calculate database shape");
+  if (!found) {
+    throw std::runtime_error("Failed to calculate database shape");
+  }
+  return {best_fst, best_nd};
 }
 
 // ---------------------------------------------------------------------------

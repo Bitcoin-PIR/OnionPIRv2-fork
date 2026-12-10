@@ -39,6 +39,8 @@ class PirTest {
     // ======================== Matrix tests ========================
     // simulation of the first dimension multiplication
     void test_fst_dim_mult();
+    // level_mat_mat_32 against a 128-bit reference on overflow-prone shapes.
+    void test_mat_mat_32();
 
     // ======================== System Information ========================
     void print_cpu_info();

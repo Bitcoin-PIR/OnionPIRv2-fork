@@ -8,6 +8,7 @@ void PirTest::run_test(const std::string &test_name) {
   else if (test_name == "ext_prod")          test_external_product();
   else if (test_name == "ext_prod_mux")      test_ext_prod_mux();
   else if (test_name == "fst_dim")           test_fst_dim_mult();
+  else if (test_name == "mat_mat_32")        test_mat_mat_32();
   else if (test_name == "fast_expand")       test_fast_expand_query();
   else if (test_name == "decrypt_mod_q")     test_decrypt_mod_q();
   else if (test_name == "mod_switch")        test_mod_switch();
@@ -24,7 +25,7 @@ void PirTest::run_test(const std::string &test_name) {
   else {
     std::cerr << "Unknown test: " << test_name << std::endl;
     std::cerr << "Available tests: pir, bfv, ext_prod, ext_prod_mux, "
-              << "fst_dim, fast_expand, decrypt_mod_q, "
+              << "fst_dim, mat_mat_32, fast_expand, decrypt_mod_q, "
               << "mod_switch, db_shape, hexl_ntt, utils_arith, "
               << "noise_sampling, rlwe_enc, cpu_info, bv_ks, "
               << "secure_rng, plan_params" << std::endl;

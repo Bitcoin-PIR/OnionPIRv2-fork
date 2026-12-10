@@ -71,6 +71,9 @@ public:
    */
   struct PreparedQuery {
     size_t client_id = 0;
+    size_t fst_dim_sz = 0;
+    size_t num_dims = 0;
+    size_t coeff_val_cnt = 0;
     std::vector<db_coeff_t> query_data;  // [level][fst_dim][2], NTT form
     // Composite first dimension: the same layout, one array per limb.
     std::vector<uint32_t> query_lo;
@@ -234,6 +237,8 @@ private:
 
   // Fill the intermediate_db_ with some ciphertext. We just need to allocate the memory.
   void fill_inter_res();
+  // Lazily allocate (or re-allocate after detach/borrowed load) owned DB buffers.
+  void ensure_owned_db();
   std::vector<RlweCt> expand_query(size_t client_id, RlweCt &query,
                                    std::vector<GSWCt> &gsw_vec);
   RlweCt finish_other_dims(std::vector<RlweCt> &mid_db, std::vector<GSWCt> &gsw_vec);

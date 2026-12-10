@@ -367,6 +367,12 @@ impl Server {
     /// rejected the call.
     pub fn push_plaintexts(&mut self, plaintexts: &[u64], count: u64, offset: u64,
                            record_indices: &[u64]) -> bool {
+        let Some(need) = count.checked_mul(params_info(1).poly_degree) else {
+            return false;
+        };
+        if (plaintexts.len() as u64) < need {
+            return false;
+        }
         let r_ptr = if record_indices.is_empty() { std::ptr::null() }
                     else { record_indices.as_ptr() };
         unsafe {
@@ -459,6 +465,14 @@ impl Server {
                                        store: &[u64],
                                        shared_num_entries: u64,
                                        index_table: &[u32]) -> bool {
+        if !store.is_empty() {
+            let Some(need) = params_info(1).coeff_val_cnt.checked_mul(shared_num_entries) else {
+                return false;
+            };
+            if (store.len() as u64) < need {
+                return false;
+            }
+        }
         let len = onion_server_set_shared_database(
             self.h,
             if store.is_empty() { std::ptr::null() } else { store.as_ptr() },
@@ -560,9 +574,10 @@ impl Drop for Server {
 /// pattern is to wrap it in `std::sync::Arc<KeyStore>` and hold one Arc
 /// alongside each server.
 ///
-/// Thread safety: the underlying C++ store is not internally synchronized.
-/// Callers must serialize key registration against query processing
-/// themselves (e.g. a `parking_lot::Mutex<()>` outside).
+/// Thread safety: every operation is synchronized by an internal mutex, and
+/// key lookups return immutable reference-counted snapshots, so concurrent
+/// key registration, removal, or LRU eviction cannot invalidate in-flight
+/// queries.
 pub struct KeyStore {
     h: KeyStoreHandle,
 }

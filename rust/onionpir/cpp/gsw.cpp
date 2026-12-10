@@ -129,6 +129,14 @@ void GSWEval::external_product(GSWCt const &gsw_enc, RlweCt const &bfv,
   }
   TIME_END(log_keys.decomp);
   const size_t gsw_rows = decomposed_bfv.size();  // 2 * l_
+  if (gsw_enc.size() < gsw_rows) {
+    throw std::invalid_argument("GSWEval::external_product: GSW key row count mismatch");
+  }
+  for (size_t j = 0; j < gsw_rows; ++j) {
+    if (gsw_enc[j].size() < 2 * coeff_val_cnt) {
+      throw std::invalid_argument("GSWEval::external_product: GSW key row width mismatch");
+    }
+  }
 
   // Transform decomposed coefficients to NTT form
   decomp_to_ntt(decomposed_bfv, context);
@@ -292,7 +300,7 @@ void GSWEval::decomp_to_ntt(std::vector<std::vector<uint64_t>> &decomp_coeffs,
   TIME_END(log_keys.ntt);
 }
 
-void GSWEval::query_to_gsw(std::vector<RlweCt> query, GSWCt gsw_key,
+void GSWEval::query_to_gsw(std::vector<RlweCt> query, const GSWCt &gsw_key,
                            GSWCt &output) {
   const size_t curr_l = query.size();
   output.resize(curr_l);

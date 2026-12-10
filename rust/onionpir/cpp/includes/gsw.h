@@ -57,12 +57,12 @@ class GSWEval {
     /*!
       Generates a GSW ciphertext from a BFV ciphertext query.
 
-      @param query - input BFV ciphertext. Should be of size l * 2.
-      @param gsw_key - GSW encryption of -s
+      @param query - input BFV ciphertexts (l rows).
+      @param gsw_key - GSW encryption of s
       @param output - output to store the GSW ciphertext as a vector of vectors of
       polynomial coefficients
     */
-    void query_to_gsw(std::vector<RlweCt> query, GSWCt gsw_key,
+    void query_to_gsw(std::vector<RlweCt> query, const GSWCt &gsw_key,
                       GSWCt &output);
 
     /*!

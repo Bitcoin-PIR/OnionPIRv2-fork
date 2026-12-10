@@ -221,11 +221,13 @@ void level_mat_mat_nochunk_u64(const uint32_t *A_data, const uint32_t *B_data,
 // for q < 2³⁰). Final 16-lane horizontal sum widens to uint128 + Barrett for
 // one mod-q per output element. Callers check the bound: see level_mat_mat
 // and level_mat_mat_32.
-static inline uint64_t hsum_to_u128_mod(__m512i v, const utils::BarrettU128 &b) {
-  alignas(64) uint64_t buf[8];
-  _mm512_store_si512((__m512i*)buf, v);
+static inline uint64_t hsum_pair_to_u128_mod(__m512i ve, __m512i vo,
+                                             const utils::BarrettU128 &b) {
+  alignas(64) uint64_t bufe[8], bufo[8];
+  _mm512_store_si512((__m512i*)bufe, ve);
+  _mm512_store_si512((__m512i*)bufo, vo);
   uint128_t s = 0;
-  for (int i = 0; i < 8; ++i) s += buf[i];
+  for (int i = 0; i < 8; ++i) s += static_cast<uint128_t>(bufe[i]) + bufo[i];
   return utils::barrett_reduce_u128(s, b);
 }
 
@@ -254,8 +256,10 @@ static inline void mat_mat_avx512_safe(const uint32_t *__restrict A,
       acc1_e = _mm512_add_epi64(acc1_e, _mm512_mul_epu32(a, b1));
       acc1_o = _mm512_add_epi64(acc1_o, _mm512_mul_epu32(a_hi, b1_hi));
     }
-    uint64_t t0 = hsum_to_u128_mod(_mm512_add_epi64(acc0_e, acc0_o), b128);
-    uint64_t t1 = hsum_to_u128_mod(_mm512_add_epi64(acc1_e, acc1_o), b128);
+    // Widen even and odd 64-bit lane sums to uint128 before adding them, so
+    // each 64-bit lane holds floor(n/16) products rather than 2*floor(n/16).
+    uint64_t t0 = hsum_pair_to_u128_mod(acc0_e, acc0_o, b128);
+    uint64_t t1 = hsum_pair_to_u128_mod(acc1_e, acc1_o, b128);
     for (size_t k = simd_end; k < cols; ++k) {
       const uint128_t a = Ar[k];
       t0 = utils::barrett_reduce_u128(t0 + a * B0[k], b128);

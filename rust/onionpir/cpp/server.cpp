@@ -25,27 +25,35 @@
 #include <bitset>
 #endif
 
-// client_bv_galois_keys_, client_gsw_keys_, and db_ are not set yet.
+// client_bv_galois_keys_, client_gsw_keys_, and owned DB buffers are allocated
+// lazily so shared-store and borrowed-buffer servers allocate zero DB heap.
 PirServer::PirServer(const PirParams &pir_params)
-    : pir_params_(pir_params),
-      num_pt_(pir_params.get_num_pt()),
+    : num_pt_(pir_params.get_num_pt()),
+      pir_params_(pir_params),
       key_gsw_(pir_params, pir_params.get_l_key(), pir_params.get_base_log2_key()),
       data_gsw_(pir_params, pir_params.get_l(), pir_params.get_base_log2()) {
+  fill_inter_res();
+}
+
+void PirServer::ensure_owned_db() {
+  shared_store_ = nullptr;
+  shared_num_entries_ = 0;
+  index_table_ = nullptr;
+  index_table_len_ = 0;
   const size_t db_elem_cnt = num_pt_ * pir_params_.get_coeff_val_cnt();
   if (pir_params_.get_composite_rns().enabled) {
-    // Composite path: two u32 arrays (mod q1 and mod q2) with the same
-    // coeff-major layout. Bytes match the u64 DB on the standard path.
-    db_lo_ = make_unique_aligned<uint32_t, 64>(db_elem_cnt);
-    db_hi_ = make_unique_aligned<uint32_t, 64>(db_elem_cnt);
+    if (!db_lo_ || !db_hi_) {
+      db_lo_ = make_unique_aligned<uint32_t, 64>(db_elem_cnt);
+      db_hi_ = make_unique_aligned<uint32_t, 64>(db_elem_cnt);
+    }
     db_lo_ptr_ = db_lo_.get();
     db_hi_ptr_ = db_hi_.get();
   } else {
-    // after NTT, each database polynomial coefficient will be in mod q. Hence,
-    // each pt coefficient is represented by K many uint64_t, same as the ciphertext.
-    db_aligned_ = make_unique_aligned<db_coeff_t, 64>(db_elem_cnt);
+    if (!db_aligned_) {
+      db_aligned_ = make_unique_aligned<db_coeff_t, 64>(db_elem_cnt);
+    }
     db_ptr_ = db_aligned_.get();
   }
-  fill_inter_res();
 }
 
 PirServer::~PirServer() {
@@ -144,6 +152,7 @@ void PirServer::process_plaintext_tile(const uint64_t *tile_pt, size_t bs,
 // Fills the database with random data. Streams in tiles so peak RAM stays at
 // ~|db_aligned_| (one copy) rather than 2x.
 void PirServer::gen_data(const std::vector<size_t>& record_indices) {
+  ensure_owned_db();
   BENCH_PRINT("Generating random data for the server database...");
   std::mt19937_64 rng(std::random_device{}());
   recorded_pts_.clear();
@@ -175,12 +184,16 @@ void PirServer::push_plaintexts(const uint64_t *plaintexts, size_t count,
                                 size_t offset,
                                 const std::vector<size_t> &record_indices) {
   if (count == 0) return;
-  if (offset + count > num_pt_) {
+  if (!plaintexts) {
+    throw std::invalid_argument("push_plaintexts: null plaintexts");
+  }
+  if (offset > num_pt_ || count > num_pt_ - offset) {
     throw std::out_of_range(
         "push_plaintexts: offset + count > num_pt (" +
         std::to_string(offset) + " + " + std::to_string(count) + " > " +
         std::to_string(num_pt_) + ")");
   }
+  ensure_owned_db();
 
   std::unordered_set<size_t> record_set(record_indices.begin(),
                                         record_indices.end());
@@ -338,6 +351,7 @@ bool PirServer::load_db_from_file(const std::string &path) {
     return false;
   }
 
+  ensure_owned_db();
   if (composite) {
     in.read(reinterpret_cast<char *>(db_lo_.get()),
             elem_cnt * sizeof(uint32_t));
@@ -367,6 +381,9 @@ void PirServer::set_shared_database(const db_coeff_t *store,
     shared_num_entries_ = 0;
     index_table_ = nullptr;
     index_table_len_ = 0;
+    db_ptr_ = nullptr;
+    db_lo_ptr_ = nullptr;
+    db_hi_ptr_ = nullptr;
     return;
   }
   if (index_table == nullptr || index_table_len != num_pt_) {
@@ -468,6 +485,10 @@ bool PirServer::load_db_from_borrowed(const uint8_t *data, size_t len) {
   // hint-only for everything else. We don't enforce it — callers who care
   // about peak throughput should align the buffer themselves.
   const uint8_t *payload = data + HEADER_BYTES;
+  shared_store_ = nullptr;
+  shared_num_entries_ = 0;
+  index_table_ = nullptr;
+  index_table_len_ = 0;
   if (composite) {
     db_lo_ptr_ = reinterpret_cast<const uint32_t *>(payload);
     db_hi_ptr_ = reinterpret_cast<const uint32_t *>(payload + elem_cnt * sizeof(uint32_t));
@@ -616,6 +637,9 @@ PirServer::evaluate_first_dim(std::vector<RlweCt> &fst_dim_query) {
                                          row_lo.data(), row_hi.data());
       }
     } else {
+      if (!db_lo_ptr_ || !db_hi_ptr_) {
+        throw std::runtime_error("evaluate_first_dim: composite DB not loaded");
+      }
       level_mat_mat_32(db_lo_ptr_, query_lo.data(), inter_res_lo_.data(),
                        other_dim_sz, fst_dim_sz, coeff_val_cnt, crt.q1);
       level_mat_mat_32(db_hi_ptr_, query_hi.data(), inter_res_hi_.data(),
@@ -655,6 +679,9 @@ PirServer::evaluate_first_dim(std::vector<RlweCt> &fst_dim_query) {
       shared_first_dim_level(query_data.data(), level, row.data());
     }
   } else {
+    if (!db_ptr_) {
+      throw std::runtime_error("evaluate_first_dim: standard DB not loaded");
+    }
     db_matrix_t db_mat { const_cast<db_coeff_t *>(db_ptr_),
                          other_dim_sz, fst_dim_sz, coeff_val_cnt };
     db_matrix_t query_mat { query_data.data(), fst_dim_sz, 2, coeff_val_cnt };
@@ -728,10 +755,33 @@ void PirServer::shared_first_dim_level_composite(const uint32_t *query_lo,
 void PirServer::shared_first_dim_levels(PirServer *const *servers,
                                         const PreparedQuery *const *queries,
                                         size_t count, size_t l0, size_t l1) {
+  if (l0 > l1) {
+    throw std::invalid_argument("shared_first_dim_levels: l0 > l1");
+  }
   size_t max_pt = 0;
   for (size_t i = 0; i < count; ++i) {
+    if (!servers[i] || !queries[i]) {
+      throw std::invalid_argument("shared_first_dim_levels: null server or prepared query");
+    }
     if (!servers[i]->shared_store_) {
       throw std::invalid_argument("shared_first_dim_levels: server has no shared store");
+    }
+    const size_t fst = servers[i]->pir_params_.get_fst_dim_sz();
+    const size_t levels = servers[i]->pir_params_.get_coeff_val_cnt();
+    if (l1 > levels) {
+      throw std::out_of_range("shared_first_dim_levels: l1 exceeds coeff_val_cnt");
+    }
+    const size_t want_elems = fst * 2 * levels;
+    if (queries[i]->fst_dim_sz != fst || queries[i]->coeff_val_cnt != levels) {
+      throw std::invalid_argument("shared_first_dim_levels: prepared query shape mismatch");
+    }
+    if constexpr (DBConsts::CompositeFirstDim) {
+      if (queries[i]->query_lo.size() != want_elems ||
+          queries[i]->query_hi.size() != want_elems) {
+        throw std::invalid_argument("shared_first_dim_levels: prepared composite buffer mismatch");
+      }
+    } else if (queries[i]->query_data.size() != want_elems) {
+      throw std::invalid_argument("shared_first_dim_levels: prepared query buffer mismatch");
     }
     max_pt = std::max(max_pt, servers[i]->num_pt_);
   }
@@ -1044,10 +1094,16 @@ PirServer::fast_expand_qry(std::size_t client_id, RlweCt &ciphertext) const {
   const size_t expan_height = pir_params_.get_expan_height(); // h
   const size_t capacity = size_t{1} << expan_height;          // 2^h
   // Source of truth: shared store if attached, else this server's own map.
-  if (shared_key_store_) shared_key_store_->touch(client_id);
-  const auto &bv_galois_key = shared_key_store_
-      ? shared_key_store_->get_galois_keys(client_id)
-      : client_bv_galois_keys_.at(client_id);
+  std::shared_ptr<const bvks::BvGaloisKeys> shared_galois;
+  const bvks::BvGaloisKeys *bv_galois_key_ptr = nullptr;
+  if (shared_key_store_) {
+    shared_key_store_->touch(client_id);
+    shared_galois = shared_key_store_->get_galois_keys(client_id);
+    bv_galois_key_ptr = shared_galois.get();
+  } else {
+    bv_galois_key_ptr = &client_bv_galois_keys_.at(client_id);
+  }
+  const auto &bv_galois_key = *bv_galois_key_ptr;
   constexpr size_t N = DBConsts::PolyDegree;
   const auto &qs = pir_params_.get_rns_mods();
   const size_t K = qs.size();
@@ -1173,6 +1229,16 @@ std::vector<RlweCt> PirServer::expand_query(size_t client_id, RlweCt &query,
   const size_t l_ep = pir_params_.get_l();
   gsw_vec.assign(pir_params_.get_num_dims() - 1, GSWCt()); // GSW ciphertexts
   if (pir_params_.get_num_dims() != 1) {  // if we do need futher dimensions
+    // Resolve the client's RGSW key once (throws std::out_of_range if absent
+    // rather than default-inserting an empty GSWCt via operator[]).
+    std::shared_ptr<const GSWCt> shared_gsw;
+    const GSWCt *gsw_for_client = nullptr;
+    if (shared_key_store_) {
+      shared_gsw = shared_key_store_->get_gsw_key(client_id);
+      gsw_for_client = shared_gsw.get();
+    } else {
+      gsw_for_client = &client_gsw_keys_.at(client_id);
+    }
     for (size_t i = 1; i < pir_params_.get_num_dims(); i++) {
       // l_ep RLWE ciphertexts per dim (one per gadget power).
       std::vector<RlweCt> lwe_vector;
@@ -1181,12 +1247,7 @@ std::vector<RlweCt> PirServer::expand_query(size_t client_id, RlweCt &query,
         auto ptr = pir_params_.get_fst_dim_sz() + (i - 1) * l_ep + k;
         lwe_vector.push_back(query_vector[ptr]);
       }
-      // Converting the BFV ciphertexts to GSW ciphertext by doing external product
-      // (client_gsw_keys_ when no shared store; SharedKeyStore::get_gsw_key when attached).
-      const GSWCt &gsw_for_client = shared_key_store_
-          ? shared_key_store_->get_gsw_key(client_id)
-          : client_gsw_keys_[client_id];
-      key_gsw_.query_to_gsw(lwe_vector, const_cast<GSWCt &>(gsw_for_client), gsw_vec[i - 1]);
+      key_gsw_.query_to_gsw(std::move(lwe_vector), *gsw_for_client, gsw_vec[i - 1]);
     }
   }
   TIME_END(CONVERT_TIME);
@@ -1219,6 +1280,9 @@ RlweCt PirServer::finish_other_dims(std::vector<RlweCt> &mid_db,
 
 void PirServer::prepare_query(size_t client_id, RlweCt &query, PreparedQuery &out) {
   out.client_id = client_id;
+  out.fst_dim_sz = pir_params_.get_fst_dim_sz();
+  out.num_dims = pir_params_.get_num_dims();
+  out.coeff_val_cnt = pir_params_.get_coeff_val_cnt();
   std::vector<RlweCt> fst_dim_query = expand_query(client_id, query, out.gsw_vec);
   const size_t query_elems =
       pir_params_.get_fst_dim_sz() * 2 * pir_params_.get_coeff_val_cnt();
@@ -1241,6 +1305,12 @@ void PirServer::prepare_query(size_t client_id, RlweCt &query, PreparedQuery &ou
 }
 
 RlweCt PirServer::finish_query(PreparedQuery &pq) {
+  if (pq.fst_dim_sz != pir_params_.get_fst_dim_sz() ||
+      pq.num_dims != pir_params_.get_num_dims() ||
+      pq.coeff_val_cnt != pir_params_.get_coeff_val_cnt() ||
+      pq.gsw_vec.size() + 1 != pir_params_.get_num_dims()) {
+    throw std::invalid_argument("finish_query: prepared query shape mismatch");
+  }
   std::vector<RlweCt> mid_db;
   mid_db.reserve(pir_params_.get_other_dim_sz());
   if (pir_params_.get_composite_rns().enabled) {

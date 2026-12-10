@@ -16,6 +16,9 @@ public:
   // so previously-registered galois/gsw keys still resolve.
   PirClient(const PirParams &pirparms, size_t client_id, RlweSk sk);
   ~PirClient() = default;
+  PirClient(const PirClient &) = delete;
+  PirClient &operator=(const PirClient &) = delete;
+  PirClient(PirClient &&) = default;
 
   // Borrow the underlying ternary secret key (NTT form, all K limbs).
   // Pair with the from-sk constructor to persist a client across processes.

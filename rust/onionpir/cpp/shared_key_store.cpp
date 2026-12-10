@@ -9,20 +9,22 @@
 // don't lock themselves (would deadlock).
 
 void SharedKeyStore::set_galois_keys(size_t client_id, bvks::BvGaloisKeys keys) {
+    auto snapshot = std::make_shared<const bvks::BvGaloisKeys>(std::move(keys));
     std::lock_guard<std::mutex> lock(mu_);
-    galois_[client_id] = std::move(keys);
+    galois_[client_id] = std::move(snapshot);
     promote_to_front(client_id);
     evict_if_full();
 }
 
 void SharedKeyStore::set_gsw_key(size_t client_id, GSWCt key) {
+    auto snapshot = std::make_shared<const GSWCt>(std::move(key));
     std::lock_guard<std::mutex> lock(mu_);
-    gsw_[client_id] = std::move(key);
+    gsw_[client_id] = std::move(snapshot);
     promote_to_front(client_id);
     evict_if_full();
 }
 
-const bvks::BvGaloisKeys &
+std::shared_ptr<const bvks::BvGaloisKeys>
 SharedKeyStore::get_galois_keys(size_t client_id) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = galois_.find(client_id);
@@ -31,13 +33,11 @@ SharedKeyStore::get_galois_keys(size_t client_id) const {
             "SharedKeyStore: no galois keys for client_id "
             + std::to_string(client_id));
     }
-    // Reference outlives the lock — caller must keep the store stable for
-    // its lifetime (see class header doc). Intended pattern: registration
-    // and query processing don't overlap in time.
     return it->second;
 }
 
-const GSWCt &SharedKeyStore::get_gsw_key(size_t client_id) const {
+std::shared_ptr<const GSWCt>
+SharedKeyStore::get_gsw_key(size_t client_id) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = gsw_.find(client_id);
     if (it == gsw_.end()) {

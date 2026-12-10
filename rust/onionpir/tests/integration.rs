@@ -338,14 +338,16 @@ fn query_queue_roundtrip() {
 }
 
 /// Deterministic plaintexts for the small-database tests: `count * n`
-/// coefficients below 2^14, which is below every configuration's plaintext
-/// modulus.
+/// coefficients bounded by the compiled configuration's packed bit width.
 fn test_plaintexts(count: usize, n: usize) -> Vec<u64> {
+    let info = params_info(1);
+    let bits = ((info.entry_size * 8) / info.poly_degree).clamp(1, 30);
+    let bound = 1u64 << bits;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     (0..count * n)
         .map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % (1 << 14)
+            (state >> 33) % bound
         })
         .collect()
 }
@@ -669,4 +671,85 @@ fn parallel_answer_query_via_shared_keystore() {
     }
     // Keystore still has exactly one client after all the parallel touches.
     assert_eq!(store.size(), 1);
+}
+
+#[test]
+fn standalone_missing_gsw_key_and_ffi_boundary_guards() {
+    // Multi-dimensional standalone server with Galois keys but no RGSW key
+    // must fail closed with an empty response instead of dereferencing an
+    // empty default-inserted GSWCt.
+    let multi_entries: u64 = 512;
+    let mut s = Server::new(multi_entries);
+    let c = Client::new(multi_entries);
+    let q = c.generate_query(0);
+
+    // Unpopulated server rejects queries cleanly even with both keys set.
+    assert!(s.set_galois_keys(c.id(), &c.galois_keys()));
+    assert!(s.answer_query(c.id(), &q).is_empty());
+    assert!(s.prepare_query(c.id(), &q).is_none());
+
+    s.gen_data(&[0]);
+    assert!(s.answer_query(c.id(), &q).is_empty());
+    assert!(s.prepare_query(c.id(), &q).is_none());
+
+    // Once RGSW key is registered, query succeeds.
+    assert!(s.set_gsw_key(c.id(), &c.gsw_key()));
+    let resp = s.answer_query(c.id(), &q);
+    assert!(!resp.is_empty());
+    assert_eq!(c.decrypt_response(&resp), s.get_original_plaintext(0));
+
+    // Secret key length validation in from_secret_key.
+    let sk = c.export_secret_key();
+    assert!(Client::from_secret_key(multi_entries, c.id(), &sk[..8]).is_none());
+    let mut bad_words = vec![0u8; 4 + 80];
+    bad_words[..4].copy_from_slice(&10u32.to_le_bytes());
+    assert!(Client::from_secret_key(multi_entries, c.id(), &bad_words).is_none());
+
+    // push_plaintexts slice-length and offset overflow guards.
+    assert!(!s.push_plaintexts(&[1u64; 16], 1, 0, &[]));
+    let n = params_info(1).poly_degree as usize;
+    let one_pt = vec![1u64; n];
+    assert!(!s.push_plaintexts(&one_pt, 1, u64::MAX, &[]));
+
+    // params_info with impossible entry count must not abort across FFI.
+    let impossible = params_info(u64::MAX);
+    assert_eq!(impossible.num_plaintexts, 0);
+}
+
+#[test]
+fn mismatched_prepared_query_and_shared_store_lifecycle_guards() {
+    let info_1d = params_info(16);
+    let info_md = params_info(512);
+    let n = info_1d.poly_degree as usize;
+    let levels = info_1d.coeff_val_cnt as usize;
+
+    let plain = test_plaintexts(4, n);
+    let mut store = vec![0u64; levels * 4];
+    assert!(onionpir::ntt_into_shared_store(&mut store, 4, &plain, 4, 0));
+
+    let mut s_1d = Server::new(16);
+    let mut s_md = Server::new(512);
+    let idx_1d = vec![0u32; info_1d.num_plaintexts as usize];
+    let idx_md = vec![0u32; info_md.num_plaintexts as usize];
+
+    // Undersized shared store slice must be rejected.
+    assert!(!unsafe { s_1d.set_shared_database(&store[..levels], 4, &idx_1d) });
+    assert!(unsafe { s_1d.set_shared_database(&store, 4, &idx_1d) });
+    assert!(unsafe { s_md.set_shared_database(&store, 4, &idx_md) });
+
+    let c_1d = Client::new(16);
+    assert!(s_1d.set_galois_keys(c_1d.id(), &c_1d.galois_keys()));
+    assert!(s_1d.set_gsw_key(c_1d.id(), &c_1d.gsw_key()));
+    let pq_1d = s_1d.prepare_query(c_1d.id(), &c_1d.generate_query(0)).unwrap();
+
+    // PreparedQuery from a 16-entry server must be rejected by a 512-entry server.
+    assert!(!onionpir::shared_first_dim(std::slice::from_mut(&mut s_md), std::slice::from_ref(&pq_1d), 2));
+    assert!(s_md.finish_query(&pq_1d).is_empty());
+
+    // Detaching shared store then repopulating owned DB via gen_data must work.
+    assert!(unsafe { s_1d.set_shared_database(&[], 0, &[]) });
+    assert!(s_1d.answer_query(c_1d.id(), &c_1d.generate_query(0)).is_empty());
+    s_1d.gen_data(&[0]);
+    let resp = s_1d.answer_query(c_1d.id(), &c_1d.generate_query(0));
+    assert_eq!(c_1d.decrypt_response(&resp), s_1d.get_original_plaintext(0));
 }

@@ -12,7 +12,9 @@ void PirTest::test_mat_mat_32() {
     size_t n;
     unsigned q_bits;
   };
-  const Shape shapes[] = {{512, 29}, {128, 30}, {512, 30}, {1024, 31}, {64, 32}};
+  const Shape shapes[] = {
+      {512, 29}, {1024, 29}, {128, 30}, {224, 30}, {256, 30},
+      {512, 30}, {1024, 31}, {64, 32}};
   const size_t m = 3, levels = 2;
   std::mt19937_64 rng(20261210);
   bool all_ok = true;

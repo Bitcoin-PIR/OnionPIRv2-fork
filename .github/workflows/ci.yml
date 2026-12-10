@@ -80,6 +80,20 @@ jobs:
       - name: C++ self-tests
         run: scripts/ci-cpp-tests.sh build/Onion-PIR
 
+      - name: C++ AVX-512 kernel self-tests (when runner supports AVX-512)
+        if: matrix.hexl == 'OFF'
+        run: |
+          if grep -q avx512f /proc/cpuinfo; then
+            cmake -S rust/onionpir -B build-avx512 -DCMAKE_BUILD_TYPE=Benchmark \
+              -DUSE_HEXL=OFF -DONIONPIR_MARCH=x86-64-v4
+            cmake --build build-avx512 --parallel
+            ./build-avx512/Onion-PIR --test mat_mat_32 --experiments 1 --warmup 0 | tee avx512.log
+            grep -q 'Success!' avx512.log
+            ! grep -qE 'WRONG|Failure!|FAIL' avx512.log
+          else
+            echo "Runner lacks AVX-512; skipping x86-64-v4 runtime check."
+          fi
+
       - name: Install the Rust toolchain
         run: rustup toolchain install stable --profile minimal
 

@@ -106,17 +106,6 @@ struct Reader {
 //   (De)serialization
 // ============================================================================
 
-// Reject an implausibly large count up front, so that a malformed blob fails
-// with an immediate throw instead of a huge allocation.
-void check_count(uint32_t value, uint32_t cap, const char *what) {
-    if (value > cap) {
-        throw std::runtime_error(std::string("ffi deserialize: implausible ")
-                                 + what + " (" + std::to_string(value) + ")");
-    }
-}
-// The secret key word count is N*K — well under 2^20.
-constexpr uint32_t kMaxPoly  = 1u << 20;
-
 void serialize_plaintext(const RlwePt &pt, std::vector<uint8_t> &out) {
     Writer w(out);
     w.u32(static_cast<uint32_t>(pt.data.size()));
@@ -129,10 +118,15 @@ void serialize_secret_key(const RlweSk &sk, std::vector<uint8_t> &out) {
     w.u64_array(sk.data.data(), sk.data.size());
 }
 
-RlweSk deserialize_secret_key(const uint8_t *data, size_t len) {
+RlweSk deserialize_secret_key(const PirParams &params, const uint8_t *data,
+                              size_t len) {
     Reader r(data, len);
     const uint32_t n = r.u32();
-    check_count(n, kMaxPoly, "secret key word count");
+    const size_t expected_words = DBConsts::PolyDegree * params.K();
+    if (static_cast<size_t>(n) != expected_words ||
+        len != 4 + expected_words * sizeof(uint64_t)) {
+        throw std::runtime_error("ffi deserialize: secret key word count mismatch");
+    }
     RlweSk sk;
     sk.data.assign(n, 0);
     r.u64_array(sk.data.data(), n);
@@ -193,21 +187,23 @@ extern "C" OnionPirParamsInfo onion_params_info(uint64_t num_entries) {
     // Constructs a transient PirParams shaped for `num_entries` plaintexts
     // (0 = compile-time default) so callers can preview the exact shape
     // they'll get from onion_server_new / onion_client_new with the same
-    // argument. Note that calculate_db_shape rounds num_entries up to a
-    // matmul-friendly value, so the returned num_plaintexts may exceed
-    // what was requested.
-    PirParams p(static_cast<size_t>(num_entries));
+    // argument. Returns a zeroed struct if `num_entries` exceeds the
+    // expansion tree's addressable capacity.
     OnionPirParamsInfo info{};
-    info.num_entries      = static_cast<uint64_t>(p.get_num_pt()); // one entry per plaintext for now
-    info.entry_size       = static_cast<uint64_t>(p.get_pt_size());
-    info.num_plaintexts   = static_cast<uint64_t>(p.get_num_pt());
-    info.fst_dim_sz       = static_cast<uint64_t>(p.get_fst_dim_sz());
-    info.other_dim_sz     = static_cast<uint64_t>(p.get_num_pt() / p.get_fst_dim_sz());
-    info.poly_degree      = static_cast<uint64_t>(DBConsts::PolyDegree);
-    info.rns_mod_count    = static_cast<uint64_t>(p.K());
-    info.coeff_val_cnt    = static_cast<uint64_t>(DBConsts::PolyDegree) * p.K();
-    info.db_size_mb       = p.get_DBSize_MB();          // pre-NTT byte budget
-    info.physical_size_mb = p.get_physical_storage_MB(); // actual on-disk size (post-NTT, level-major)
+    try {
+        PirParams p(static_cast<size_t>(num_entries));
+        info.num_entries      = static_cast<uint64_t>(p.get_num_pt()); // one entry per plaintext for now
+        info.entry_size       = static_cast<uint64_t>(p.get_pt_size());
+        info.num_plaintexts   = static_cast<uint64_t>(p.get_num_pt());
+        info.fst_dim_sz       = static_cast<uint64_t>(p.get_fst_dim_sz());
+        info.other_dim_sz     = static_cast<uint64_t>(p.get_num_pt() / p.get_fst_dim_sz());
+        info.poly_degree      = static_cast<uint64_t>(DBConsts::PolyDegree);
+        info.rns_mod_count    = static_cast<uint64_t>(p.K());
+        info.coeff_val_cnt    = static_cast<uint64_t>(DBConsts::PolyDegree) * p.K();
+        info.db_size_mb       = p.get_DBSize_MB();          // pre-NTT byte budget
+        info.physical_size_mb = p.get_physical_storage_MB(); // actual on-disk size (post-NTT, level-major)
+    } catch (...) {
+    }
     return info;
 }
 
@@ -260,7 +256,8 @@ extern "C" OnionClientHandle onion_client_new_from_sk(uint64_t num_entries,
                                                       size_t sk_len) {
     if (!sk_data) return nullptr;
     try {
-        RlweSk sk = deserialize_secret_key(sk_data, sk_len);
+        PirParams params(static_cast<size_t>(num_entries));
+        RlweSk sk = deserialize_secret_key(params, sk_data, sk_len);
         return new OnionPirClient_t(static_cast<size_t>(num_entries),
                                     static_cast<size_t>(client_id),
                                     std::move(sk));
@@ -636,11 +633,8 @@ extern "C" int onion_server_set_shared_database(OnionServerHandle h,
                                                 uint64_t index_table_len) {
     auto *s = static_cast<OnionPirServer_t *>(h);
     if (!s) return 0;
+    if (sizeof(db_coeff_t) != sizeof(uint64_t)) return 0;
     try {
-        // db_coeff_t is uint64 in the default (n=2048,K=1) config. If a future
-        // build switches to uint32, the FFI signature stays uint64 and the
-        // cast below clamps each entry — caller-facing format is always u64
-        // for simplicity. Today this is a no-op cast.
         s->inner.set_shared_database(
             reinterpret_cast<const db_coeff_t *>(store),
             static_cast<size_t>(shared_num_entries),

@@ -277,13 +277,13 @@ namespace DBConsts {
                      FirstDimRNSMods[0] + FirstDimRNSMods[1] == RnsMods[0]),
                 "FirstDimRNSMods must be two limbs of at most 32 bits that add up to RnsMods[0]");
 
-  // A composite modulus is never within a few bits of a power of two, so its
-  // signed decompositions need the carry room (see gadget_carry_bits). The
-  // key-switching base, floor(width / L_KS) + 1 bits, always has it.
-  static_assert(!CompositeFirstDim ||
+  // Any single-modulus (K=1) signed decomposition needs at least one carry bit
+  // above the modulus (see gadget_carry_bits). The key-switching base,
+  // floor(width / L_KS) + 1 bits, always has it.
+  static_assert(RnsMods.size() != 1 ||
                     (gadget_carry_bits(RnsMods[0], L_EP) >= 1 &&
                      gadget_carry_bits(RnsMods[0], L_KEY) >= 1),
-                "L_EP and L_KEY must leave a carry bit above a composite modulus");
+                "L_EP and L_KEY must leave a carry bit above a K=1 modulus");
 
   // Stack buffers of the decompositions (gsw.cpp, bv_keyswitch.cpp).
   constexpr size_t MaxGadgetLen = 16;
